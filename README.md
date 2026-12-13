@@ -1,13 +1,19 @@
-# jasmine-kotlin-rust
+# EHViewer Kotlin Rust
 
-Jasmine 的 Android 原生版。应用与界面使用 Kotlin 和 Jetpack Compose，漫画协议、取图和图像还原由自研 Rust 核心实现。
+Android arm64 应用。Rust 负责 EH 与 EX 请求、解析、阅读资源和本地数据，Kotlin Compose 负责界面与平台操作。采用 Jasmine 主题及四栏导航。
+
+- [规范与约束](规范与约束.md)
+- [任务与验收状态](任务拆解以及工程落地流程.md)
+- [改动记录](docs/改动记录.md)
+
+使用 `./gradlew :app:assembleDebug :app:testDebugUnitTest` 构建测试，使用 `./gradlew :app:assembleRelease :app:lintRelease` 生成未签名发布包并检查。当前仓库未配置正式签名。Android SDK 36，NDK 28.2.13676358，JDK 17，Rust 版本见 rust-toolchain.toml。
 
 ## 本地检查
 
 - `python3 tools/workflow.py references` 返回代码对照用的两个固定版本检出路径。同一仓库的工作树共用检出。
 - `python3 tools/workflow.py verify-rust` 运行本机 Rust 单元测试。源码、Cargo 配置、工具链和环境一致时复用成功结果。需要复测时加 `--force`。
 
-## 项目文档
+## Jasmine 原项目历史文档（不作为 EHViewer 验收依据）
 
 - [功能定稿清单](docs/功能定稿清单.md)记录保留和退役功能、数据范围及验收条件。
 - [迁移路线图](docs/迁移路线图.md)记录各阶段的目标、完成条件和当前进度。

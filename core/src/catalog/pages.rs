@@ -1,0 +1,367 @@
+use super::*;
+use std::{
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::PathBuf,
+};
+
+static KEYS: LazyLock<Mutex<HashMap<u64, String>>> = LazyLock::new(Default::default);
+static POSITION: Mutex<Option<(u64, usize)>> = Mutex::new(None);
+
+fn page_html(text: &str, original: bool) -> R<(String, Option<String>)> {
+    if text.contains("exceeded your image limit") || text.contains("509.gif") {
+        return Err("limit");
+    }
+    let doc = Html::parse_document(text);
+    let img = if original {
+        link(doc.root_element(), "a[href*='fullimg']").ok_or("original")?
+    } else {
+        doc.select(&sel("#img, #i3 img"))
+            .next()
+            .and_then(|e| e.attr("src"))
+            .ok_or("parse")?
+            .to_owned()
+    };
+    let key = text
+        .split_once("showkey=\"")
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .map(|(k, _)| k.to_string());
+    Ok((img, key))
+}
+
+static RETRY_KEYS: LazyLock<Mutex<HashMap<(u64, usize), String>>> = LazyLock::new(Default::default);
+fn reload_key(text: &str) -> Option<String> {
+    let key = text.split_once("nl('")?.1.split_once("')")?.0;
+    (!key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| key.to_string())
+}
+fn resolve(
+    base: &str,
+    cookie: &str,
+    book: u64,
+    gid: u64,
+    index: usize,
+    page: &str,
+    original: bool,
+    fresh: bool,
+    reload: &mut Option<String>,
+) -> R<String> {
+    let key = KEYS.lock().unwrap().get(&book).cloned();
+    if let Some(k) = key.filter(|_| !fresh) {
+        let token = page.split('/').nth(4).ok_or("parse")?;
+        let api = if base == EH {
+            "https://api.e-hentai.org/api.php"
+        } else {
+            "https://exhentai.org/api.php"
+        };
+        let data = json!({"method":"showpage","gid":gid,"page":index+1,"imgkey":token,"showkey":k});
+        match checked(
+            client()
+                .post(api)
+                .header("Cookie", cookie)
+                .header("Referer", page)
+                .json(&data)
+                .send(),
+        ) {
+            Ok(r) => {
+                if let Ok(resp) = r.json::<V>() {
+                    let fragment = format!("{}{}", string(&resp, "i3"), string(&resp, "i6"));
+                    *reload = reload_key(&fragment);
+                    match page_html(&fragment, original) {
+                        Ok((url, _)) => return Ok(url),
+                        Err("limit") => return Err("limit"),
+                        _ => (),
+                    }
+                }
+            }
+            Err("limit") => return Err("limit"),
+            _ => (),
+        }
+    }
+    let mut request = client().get(page).header("Cookie", cookie);
+    if fresh {
+        if let Some(k) = reload.as_ref() {
+            request = request.query(&[("nl", k)])
+        }
+    }
+    let bytes = body(checked(request.send())?)?;
+    *reload = reload_key(&String::from_utf8_lossy(&bytes));
+    let (img, show) = page_html(&String::from_utf8_lossy(&bytes), original)?;
+    if let Some(key) = show {
+        let mut keys = KEYS.lock().unwrap();
+        if keys.len() >= 32 {
+            keys.clear()
+        }
+        keys.insert(book, key);
+    }
+    Ok(img)
+}
+
+fn download(base: &str, cookie: &str, page: &str, img: &str) -> R<Vec<u8>> {
+    let mut u = Url::parse(base).unwrap().join(img).map_err(|_| "parse")?;
+    for _ in 0..3 {
+        if u.scheme() != "https"
+            || !u.host_str().is_some_and(|h| {
+                ["ehgt.org", "hath.network", "exhentai.org", "e-hentai.org"]
+                    .iter()
+                    .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+            })
+        {
+            return Err("invalid_link");
+        }
+        let mut req = client().get(u.clone()).header("Referer", page);
+        if u.as_str().starts_with(base) {
+            req = req.header("Cookie", cookie)
+        }
+        let r = req.send().map_err(|e| {
+            if e.is_timeout() {
+                "timeout"
+            } else {
+                "image_connect"
+            }
+        })?;
+        if r.status().is_server_error() && r.status().as_u16() != 509 {
+            return Err("image_server");
+        }
+        if r.status().is_redirection() {
+            u = u
+                .join(
+                    r.headers()
+                        .get("location")
+                        .and_then(|h| h.to_str().ok())
+                        .ok_or("expired")?,
+                )
+                .map_err(|_| "expired")?;
+            continue;
+        }
+        if matches!(r.status().as_u16(), 404 | 410) {
+            return Err("expired");
+        }
+        let r = checked(Ok(r))?;
+        if !r
+            .headers()
+            .get("content-type")
+            .is_some_and(|h| h.as_bytes().starts_with(b"image/"))
+        {
+            return Err("expired");
+        }
+        let mut bytes = Vec::new();
+        r.take(64 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "network")?;
+        if bytes.len() > 64 * 1024 * 1024 || bytes.len() < 32 {
+            return Err("parse");
+        }
+        return Ok(bytes);
+    }
+    Err("expired")
+}
+
+fn locate(v: &V, g: &V, index: usize, base: &str) -> R<V> {
+    let mut batch = v["batch"].clone();
+    let matches = |p: &&V| p["index"].as_u64() == Some(index as u64);
+    if let Some(found) = batch.as_array().and_then(|a| a.iter().find(matches)) {
+        return Ok(found.clone());
+    }
+    let mut page = 0;
+    for _ in 0..2 {
+        let mut query = v.clone();
+        query["url"] = json!(format!("{}?p={page}", string(g, "url")));
+        let mut response = read(&query, "detail")?;
+        batch = response["previews"].take();
+        let items = batch.as_array().ok_or("parse")?;
+        if let Some(found) = items.iter().find(matches) {
+            same(string(found, "url"), base)?;
+            return Ok(found.clone());
+        }
+        if items.is_empty() {
+            break;
+        }
+        page = index / items.len();
+    }
+    Err("preview_missing")
+}
+
+pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
+    if op == "quota" {
+        let r = checked(
+            client()
+                .get("https://e-hentai.org/home.php")
+                .header("Cookie", cookie)
+                .send(),
+        )?;
+        let bytes = body(r)?;
+        let doc = Html::parse_document(&String::from_utf8_lossy(&bytes));
+        let n: Vec<u32> = doc
+            .select(&sel(".homebox p > strong"))
+            .take(2)
+            .filter_map(|e| txt(e).replace(',', "").parse().ok())
+            .collect();
+        return match n.as_slice() {
+            [a, b] => Ok(json!({"used":a,"left":b.saturating_sub(*a)})),
+            _ => Err("parse"),
+        };
+    }
+    if op == "stop" {
+        *POSITION.lock().unwrap() = None;
+        return Ok(json!({}));
+    }
+    let g = gallery(string(v, "book"), base).ok_or("invalid_link")?;
+    let gid = g["gid"].as_u64().unwrap();
+    let index = string(v, "index")
+        .parse::<usize>()
+        .map_err(|_| "invalid_page")?;
+    let total = string(v, "count")
+        .parse::<usize>()
+        .map_err(|_| "invalid_page")?;
+    if index >= total {
+        return Err("invalid_page");
+    }
+    let original = v["quality"] == "original";
+    let mut hash = DefaultHasher::new();
+    (base, cookie, gid, string(&g, "token"), original).hash(&mut hash);
+    let book = hash.finish();
+    let dir = PathBuf::from(string(v, "database"))
+        .parent()
+        .ok_or("storage")?
+        .join("reading")
+        .join(format!("{book:x}"));
+    let at = |i: usize| dir.join(i.to_string());
+    let current = || *POSITION.lock().unwrap() == Some((book, index));
+    if op == "focus" {
+        *POSITION.lock().unwrap() = Some((book, index));
+        return Ok(json!({}));
+    }
+    if op == "preload" && (!current() || original || index + 1 >= total) {
+        return Ok(json!({}));
+    }
+    let target = if op == "preload" { index + 1 } else { index };
+    if !original && v["downloading"] != "yes" {
+        if let Some(file) = super::library::offline(v, gid, target) {
+            return Ok(json!({"path":file}));
+        }
+    }
+    let path = at(target);
+    let result = || json!({"path":path});
+    if path.is_file() && v["retry"] != "yes" {
+        return Ok(result());
+    }
+    if base == EX && cookie.is_empty() {
+        return Err("guest");
+    }
+    let batch: V = serde_json::from_str(string(v, "previews")).map_err(|_| "parse")?;
+    let p = locate(
+        &json!({"site":v["site"],"session":cookie,"batch":batch}),
+        &g,
+        target,
+        base,
+    )?;
+    let page = same(string(&p, "url"), base)?;
+    if !page.path().starts_with("/s/") || !page.path().ends_with(&format!("/{gid}-{}", target + 1))
+    {
+        return Err("invalid_link");
+    }
+    let key = format!("page:{book}:{target}");
+    let flight = ACTIVE
+        .lock()
+        .unwrap()
+        .entry(key.clone())
+        .or_default()
+        .clone();
+    let output = flight
+        .get_or_init(|| {
+            if path.is_file() && v["retry"] != "yes" {
+                return Ok(result());
+            }
+            let mut reload = RETRY_KEYS.lock().unwrap().remove(&(book, target));
+            for fresh in [false, true] {
+                if op == "preload" && !current() {
+                    return Err("cancelled");
+                }
+                let url = match resolve(
+                    base,
+                    cookie,
+                    book,
+                    gid,
+                    target,
+                    page.as_str(),
+                    original,
+                    fresh || reload.is_some(),
+                    &mut reload,
+                ) {
+                    Ok(u) => u,
+                    Err("network" | "timeout") if !fresh => continue,
+                    Err(e) => return Err(e),
+                };
+                if op == "preload" && !current() {
+                    return Err("cancelled");
+                }
+                match download(base, cookie, page.as_str(), &url) {
+                    Ok(bytes) => {
+                        fs::create_dir_all(&dir).map_err(|_| "storage")?;
+                        let tmp = path.with_extension("part");
+                        fs::write(&tmp, bytes)
+                            .and_then(|_| fs::rename(tmp, &path))
+                            .map_err(|_| "storage")?;
+                        return Ok(result());
+                    }
+                    Err(
+                        e @ ("expired" | "network" | "timeout" | "image_connect" | "image_server"),
+                    ) => {
+                        if !fresh {
+                            continue;
+                        }
+                        if let Some(next) = reload.take() {
+                            let mut keys = RETRY_KEYS.lock().unwrap();
+                            if keys.len() >= 64 {
+                                keys.clear()
+                            }
+                            keys.insert((book, target), next);
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err("expired")
+        })
+        .clone();
+    let mut active = ACTIVE.lock().unwrap();
+    if active.get(&key).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+        active.remove(&key);
+    }
+    drop(active);
+    if output == Err("cancelled") && op == "reader" {
+        return request(v, op, base, cookie);
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn html() {
+        assert_eq!(
+            reload_key("onclick=\"return nl('a2b');\"").as_deref(),
+            Some("a2b")
+        );
+        assert_eq!(reload_key("nl('a&b')"), None);
+        let page = r#"<div id="i3"><img id="img" src="https://a.test/1"></div><script>var showkey="abc";</script>"#;
+        assert_eq!(page_html(page, false).unwrap().1.as_deref(), Some("abc"));
+        assert_eq!(page_html(page, true), Err("original"));
+        assert_eq!(page_html("509.gif", false), Err("limit"));
+    }
+    #[test]
+    #[ignore]
+    fn online() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = read(&json!({"query":"landscape","exclude":"767"}), "list").unwrap();
+        let first = &list["items"][0];
+        let detail = read(first, "detail").unwrap();
+        let mut v = json!({"database":dir.path().join("test.db"),"book":first["url"],"index":"0","count":detail["gallery"]["page_count"].to_string(),"previews":detail["previews"].to_string()});
+        let file = request(&v, "reader", EH, "").unwrap();
+        assert!(std::path::Path::new(string(&file, "path")).is_file());
+        v["previews"] = V::Null;
+        assert_eq!(request(&v, "reader", EH, "").unwrap(), file);
+    }
+}

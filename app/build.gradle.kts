@@ -9,12 +9,12 @@ val minimumAndroidSdk = 24
 val rustTarget = "aarch64-linux-android"
 
 android {
-    namespace = "app.jasmine.nativeclient"
+    namespace = "app.ehviewer.nativeclient"
     compileSdk = 36
     ndkVersion = androidNdkVersion
 
     defaultConfig {
-        applicationId = "app.jasmine.nativeclient"
+        applicationId = "app.ehviewer.nativeclient"
         minSdk = minimumAndroidSdk
         targetSdk = 36
         versionCode = 1
@@ -34,6 +34,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    // Keep the inherited Java source tree outside the APK during migration.
+    sourceSets["main"].java.setSrcDirs(emptyList<String>())
     sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("rustJniLibs"))
 }
 
@@ -46,16 +48,18 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.11.0")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.work:work-runtime-ktx:2.10.5")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
 
 val coreDirectory = rootProject.layout.projectDirectory.dir("core")
 val cargoTargetDirectory = layout.buildDirectory.dir("cargo")
-val nativeLibrary = cargoTargetDirectory.map { it.file("$rustTarget/release/libjasmine_core.so") }
+val nativeLibrary = cargoTargetDirectory.map { it.file("$rustTarget/release/libehviewer_core.so") }
 val sdkDirectory = androidComponents.sdkComponents.sdkDirectory
 
 val buildRust by tasks.registering(Exec::class) {
     group = "build"
-    description = "Build the Jasmine Rust core for Android arm64."
+    description = "Build the EHViewer Rust core for Android arm64."
     inputs.dir(coreDirectory.dir("src"))
     inputs.files(coreDirectory.file("Cargo.toml"), coreDirectory.file("Cargo.lock"))
     inputs.file(rootProject.layout.projectDirectory.file("rust-toolchain.toml"))

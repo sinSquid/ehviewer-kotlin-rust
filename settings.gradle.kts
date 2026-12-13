@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "jasmine-kotlin-rust"
+rootProject.name = "ehviewer-kotlin-rust"
 include(":app")
