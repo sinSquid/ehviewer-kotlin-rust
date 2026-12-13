@@ -1,0 +1,20 @@
+<resources>
+    <attr name="searchHandleTip" format="color" />
+    <attr name="searchHandleBase" format="color" />
+    <style name="SearchHandlesLight">
+        <item name="searchHandleTip">#506C8D</item>
+        <item name="searchHandleBase">#718DA9</item>
+        <item name="android:colorAccent">#31577C</item>
+    </style>
+    <style name="SearchHandlesDark">
+        <item name="searchHandleTip">#849FB9</item>
+        <item name="searchHandleBase">#A3BDD4</item>
+        <item name="android:colorAccent">#AAC8E8</item>
+    </style>
+    <style name="JasmineSearchEditor">
+        <item name="android:textSelectHandle">@drawable/search_handle_cursor</item>
+        <item name="android:textSelectHandleLeft">@drawable/search_handle_left</item>
+        <item name="android:textSelectHandleRight">@drawable/search_handle_right</item>
+        <item name="android:textCursorDrawable">@drawable/search_cursor_line</item>
+    </style>
+</resources>
