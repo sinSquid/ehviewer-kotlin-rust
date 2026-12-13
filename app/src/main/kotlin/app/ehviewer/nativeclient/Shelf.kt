@@ -43,8 +43,11 @@ class QueueWorker(ctx:Context, params:WorkerParameters):CoroutineWorker(ctx,para
         return try {
             repeat(16) {
                 if(isStopped) return Result.retry()
-                if(api.call("step").optBoolean("idle")) return Result.success()
-                delay(550)
+                if(PrivatePreferences(ctx).load("session").orEmpty()!=session)return Result.success()
+                val result=api.call("step")
+                if(result.has("tree")) externalStep(ctx,api,result)
+                if(result.optBoolean("idle")) return Result.success()
+                delay(if(result.str("state")=="waiting") 550 else 1800)
             }
             schedule(ctx,site)
             Result.success()
@@ -54,7 +57,7 @@ class QueueWorker(ctx:Context, params:WorkerParameters):CoroutineWorker(ctx,para
 }
 
 @Composable
-internal fun Shelf(api:Api, history:Boolean, open:(JSONObject,Int?)->Unit) {
+internal fun Shelf(api:Api, history:Boolean, replay:(JSONObject)->Unit, open:(JSONObject,Int?)->Unit) {
     val ctx=LocalContext.current
     val notice=LocalNotice.current
     val scope=rememberCoroutineScope()
@@ -63,25 +66,28 @@ internal fun Shelf(api:Api, history:Boolean, open:(JSONObject,Int?)->Unit) {
     var filter by rememberSaveable {mutableStateOf("")}
     var confirm by remember {mutableStateOf<Pair<String,JSONObject>?>(null)}
     var selected by remember {mutableStateOf(setOf<Long>())}
+    var managing by remember {mutableStateOf(false)}
+    var rename by remember {mutableStateOf(false)}
     var group by remember {mutableStateOf("")}
     var edit by remember {mutableStateOf<JSONObject?>(null)}
     var busy by remember {mutableStateOf(true)}
     fun refresh(action:String="",entry:JSONObject=JSONObject(),page:Int=0) {
         scope.launch {
             try {
-                records=api.records(action,entry,page,"label" to group)
+                records=if(action=="delete") removeDownload(ctx,api,entry) else api.records(action,entry,page,"label" to group)
                 if(action=="resume") schedule(ctx,api.site)
             }catch(_:Exception){notice.show("操作失败，请检查存储")}
             finally{busy=false}
         }
     }
-    LaunchedEffect(Unit) {
-        do {
-            refresh()
+    LaunchedEffect(Unit) { refresh() }
+    LaunchedEffect(!history && records.any{it.str("state")=="queued"}) {
+        while(!history && records.any{it.str("state")=="queued"}){
             delay(1500)
-        }while(!history && records.any{it.str("state")=="queued"})
+            refresh()
+        }
     }
-    val tabs=if(history) listOf("最近阅读","书签") else listOf("本地收藏","下载")
+    val tabs=if(history) listOf("阅读","书签","搜索") else listOf("收藏","离线书架")
     val downloads=!history && section==1
     var showSearch by remember {mutableStateOf(false)}
     var showQueue by remember {mutableStateOf(false)}
@@ -109,6 +115,20 @@ internal fun Shelf(api:Api, history:Boolean, open:(JSONObject,Int?)->Unit) {
         } && (it.str("title").contains(filter,true)||it.str("group").contains(filter,true))
     }.let{if(downloads && sort=="按名称") it.sortedBy { r->r.str("title") } else if(downloads) it.sortedByDescending{r->r.optLong("position")} else it}
     Column(Modifier.fillMaxSize().padding(horizontal=jasmineGutter)) {
+        val recent=records.firstOrNull{!it.isNull("page")}
+        if(!history && recent!=null){
+            Row(Modifier.fillMaxWidth().heightIn(min=68.dp),verticalAlignment=Alignment.CenterVertically){
+                Box(Modifier.width(48.dp).height(51.dp).clickable{open(recent,null)}){
+                    BookCover(if(recent.str("state").isBlank())recent.str("cover") else "local:${recent.str("id")}:0",api,format=CoverFormat.Small)
+                }
+                Column(Modifier.weight(1f).clickable{open(recent,recent.getInt("page"))}){
+                    HistoryTitle(recent.str("title"),Modifier.fillMaxWidth())
+                    Text("最近阅读 · 第 ${recent.getInt("page")+1} 页",style=MaterialTheme.typography.bodySmall)
+                }
+                ShelfIconButton(JasmineGlyph.Play,"继续阅读",tint=LocalActionIconColors.current.read){open(recent,recent.getInt("page"))}
+            }
+            HorizontalDivider()
+        }
         Row(verticalAlignment=Alignment.CenterVertically) {
             tabs.forEachIndexed {i,t->JasmineTab(t,section==i,{section=i;selected=emptySet()})}
             Spacer(Modifier.weight(1f))
@@ -116,9 +136,25 @@ internal fun Shelf(api:Api, history:Boolean, open:(JSONObject,Int?)->Unit) {
                 ShelfIconButton(JasmineGlyph.Search,"搜索书架"){showSearch=!showSearch;if(!showSearch)filter=""}
                 ShelfIconButton(JasmineGlyph.Download,"下载队列"){showQueue=true}
             }
+            if(history && section==0 && rows.isNotEmpty()) TextButton({managing=!managing;selected=emptySet()}){Text(if(managing)"完成" else "管理")}
             if(history && section==0 && rows.isNotEmpty()) ShelfIconButton(JasmineGlyph.ClearGroup,"清空历史"){confirm="clear" to JSONObject()}
         }
         HorizontalDivider()
+        if(history && section==2) {
+            var terms by remember{mutableStateOf(emptyList<String>())}
+            LaunchedEffect(Unit) {terms=api.call("searches","kind" to "history").labels("items")}
+            LazyVerticalGrid(GridCells.Fixed(1)){
+                items(terms){term->
+                    HistoryRow(true,"删除搜索记录",{
+                        scope.launch{terms=api.call("searches","kind" to "history","action" to "delete","entry" to term).labels("items")}
+                    }){
+                        val q=JSONObject(term)
+                        HistoryTitle(q.str("query").ifBlank{"组合筛选"},Modifier.weight(1f).clickable{replay(q)}.padding(vertical=10.dp))
+                    }
+                }
+            }
+            return@Column
+        }
         if(!history) {
             if(showSearch) OfflineShelfSearch(filter){filter=it}
             if(downloads) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)){
@@ -127,6 +163,10 @@ internal fun Shelf(api:Api, history:Boolean, open:(JSONObject,Int?)->Unit) {
                 Box(Modifier.weight(1f)){ShelfSelect("排序",JasmineGlyph.SortOrder,listOf("默认排序","按名称"),sort){sort=it}}
             }
         }
+        if(history && managing && selected.isNotEmpty()) TextButton({
+            val batch=rows.filter{it.getLong("id") in selected}
+            scope.launch{try{batch.forEach{api.records("reset",it)}; selected=emptySet();refresh()}catch(_:Exception){notice.show("删除失败")}}
+        }){ Text("删除选中记录（${selected.size}）") }
         if(downloads && selected.isNotEmpty()) Row {
             listOf("pause" to "暂停","resume" to "恢复","cancel" to "取消任务","forget" to "移除").forEach{(op,label)->
                 TextButton({
@@ -139,24 +179,31 @@ internal fun Shelf(api:Api, history:Boolean, open:(JSONObject,Int?)->Unit) {
         if(busy) JasminePageLoading()
         else if(rows.isEmpty()) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){Text("暂无记录")}
         LazyVerticalGrid(GridCells.Fixed(1)) {
-            items(rows,key={it.getLong("id")}) {r->
+            itemsIndexed(rows,key={_,r->r.getLong("id")}) {index,r->
                 val id=r.getLong("id")
                 val mark=history && section==1
                 if(history && !mark) {
+                    Column {
+                    val date=java.text.SimpleDateFormat("yyyy-MM-dd",java.util.Locale.ROOT)
+                    val day=date.format(java.util.Date(r.optLong("time")))
+                    val previous=rows.getOrNull(index-1)
+                    if(previous==null||date.format(java.util.Date(previous.optLong("time")))!=day)Text(day,Modifier.padding(vertical=6.dp),style=MaterialTheme.typography.labelSmall)
                     HistoryRow(true,"删除阅读进度",{refresh("reset",r)}) {
+                        if(managing)Checkbox(id in selected,{selected=if(it)selected+id else selected-id})
                         Box(Modifier.width(48.dp).height(51.dp).clickable{open(r,null)}) {
-                            BookCover(r.str("cover"),api,format=CoverFormat.Small)
+                            BookCover(if(r.str("state").isNotEmpty()) "local:${id}:0" else r.str("cover"),api,format=CoverFormat.Small)
                         }
                         Column(Modifier.weight(1f).clickable {open(r,r.getInt("page"))}.padding(vertical=6.dp)){
                             HistoryTitle(r.str("title"),Modifier.fillMaxWidth())
                             Text("第 ${r.getInt("page")+1} 页",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    return@items
+                    }
+                    return@itemsIndexed
                 }
                 Row(Modifier.fillMaxWidth().clickable {open(r,null)}
                     .padding(vertical=4.dp),verticalAlignment=Alignment.CenterVertically) {
-                    BookCover(r.str("cover"),api,format=CoverFormat.Small)
+                    BookCover(if(r.str("state").isNotEmpty()) "local:${id}:0" else r.str("cover"),api,format=CoverFormat.Small)
                     Spacer(Modifier.width(8.dp))
                     if(downloads) Checkbox(id in selected,{selected=if(it)selected+id else selected-id})
                     Column(Modifier.weight(1f)) {
@@ -180,9 +227,9 @@ internal fun Shelf(api:Api, history:Boolean, open:(JSONObject,Int?)->Unit) {
                         var expanded by remember{mutableStateOf(false)}
                         ShelfIconButton(JasmineGlyph.FolderManage,"管理下载"){expanded=true}
                         DropdownMenu(expanded,{expanded=false}){
-                            listOf("resume" to "恢复或重试","pause" to "暂停","cancel" to "取消下载","pin" to "置顶","group" to "移动分组","forget" to "仅移除记录","delete" to "删除文件").forEach{(op,t)->
+                            listOf("resume" to "恢复或重试","pause" to "暂停","cancel" to "取消下载","pin" to "置顶","group" to "移动分组","rename_group" to "重命名或解散分组","promote_group" to "分组置顶","forget" to "仅移除记录","delete" to "删除文件").forEach{(op,t)->
                                 DropdownMenuItem({Text(t)},onClick={expanded=false;when(op){
-                                    "group"->{group=r.str("group");edit=r}
+                                    "group","rename_group"->{rename=op=="rename_group";group=r.str("group");if(rename&&group.isBlank())notice.show("当前未分组") else edit=r}
                                     "delete"->confirm=op to r
                                     else->refresh(op,r)
                                 }})
@@ -197,6 +244,6 @@ internal fun Shelf(api:Api, history:Boolean, open:(JSONObject,Int?)->Unit) {
     }
     confirm?.let{(op,r)-> ActionDialog({confirm=null},confirmButton={TextButton({refresh(op,r);confirm=null}){Text("确认")}},
         dismissButton={TextButton({confirm=null}){Text("取消")}},title=if(op=="clear")"清空当前账号的阅读历史？" else "删除这本画廊的离线文件？")}
-    edit?.let{r->ActionDialog({edit=null},title="下载分组",text={OutlinedTextField(group,{group=it})},
-        confirmButton={TextButton({refresh("group",r);edit=null}){Text("保存")}})}
+    edit?.let{r->ActionDialog({edit=null},title=if(rename)"重命名分组，留空解散" else "移动到分组",text={OutlinedTextField(group,{group=it})},
+        confirmButton={TextButton({refresh(if(rename)"rename_group" else "group",r);edit=null}){Text("保存")}})}
 }

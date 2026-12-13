@@ -32,7 +32,8 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
     var origin by remember { mutableStateOf<JSONObject?>(null) }
     var jump by remember { mutableStateOf<Int?>(null) }
     val backdrop=rememberNavigationGlassBackdrop()
-    val fields = remember { mutableStateMapOf<String,String>() }
+    val rules=LocalContext.current.getSharedPreferences("filters-"+api.storageScope,0)
+    val fields = remember { mutableStateMapOf<String,String>().apply{put("block",rules.getString("block","").orEmpty())} }
     var filters by remember { mutableStateOf(false) }
     var columns by rememberSaveable { mutableIntStateOf(4) }
     val state = rememberLazyGridState()
@@ -84,6 +85,7 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
         if(detail==null) runCatching {local=api.records().filter{it.optBoolean("favorite")}.map{it.str("url")}.toSet()}
     }
     fun search() {
+        rules.edit().putString("block",fields["block"].orEmpty()).apply()
         filters = false
         channel=""
         tab=MainTab.Discover
@@ -110,7 +112,7 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
     Column(Modifier.fillMaxSize().padding(bottom=mainNavigationRowHeight+inset).then(navigationBackdrop(mainNavigationRowHeight,backdrop))) {
     if(tab==MainTab.Settings) { Options(api,switch,login);return@Column }
     if(tab!=MainTab.Discover) {
-        key(tab) { Shelf(api,tab==MainTab.History) { r,p -> origin=r;jump=p;detail=r.str("url") } }
+        key(tab) { Shelf(api,tab==MainTab.History,{q->fields.clear();q.keys().forEach{fields[it]=q.str(it)};search()}) { r,p -> origin=r;jump=p;detail=r.str("url") } }
         return@Column
     }
     JasmineModal(visible=filters,onDismissRequest={filters=false},
@@ -129,6 +131,7 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
         catalog.failed=error.isNotBlank()
         catalog.hasMore=next.isNotBlank()
         catalog.load={fetch(next.isNotBlank())}
+        if(error.isNotBlank()) Text(error,Modifier.padding(horizontal=jasmineGutter),color=MaterialTheme.colorScheme.error)
         CatalogScreen(catalog,api,columns,channel,rank,active["query"].orEmpty(),::change,
             {filters=true},{columns=if(columns==4)2 else columns+1},{fields.clear();search()},{fetch()}){detail=it.url}
     }
@@ -151,6 +154,7 @@ private fun Filters(api: Api, f: MutableMap<String,String>, search: ()->Unit) {
     }
     LaunchedEffect(kind) {update("list")}
     LaunchedEffect(f["query"]) {
+        delay(150)
         val a=api.call("suggest","query" to f["query"].orEmpty()).getJSONArray("items")
         suggestions=List(a.length()){a.getJSONArray(it)}
     }
@@ -177,7 +181,7 @@ private fun Filters(api: Api, f: MutableMap<String,String>, search: ()->Unit) {
                     Modifier.weight(1f),label={ Text(n) },singleLine=true)
             }
         }
-        OutlinedTextField(f["block"].orEmpty(),{f["block"]=it},label={Text("屏蔽标题、标签或上传者")},singleLine=true)
+        OutlinedTextField(f["block"].orEmpty(),{f["block"]=it},label={Text("屏蔽规则，每行一条，# 开头停用")},maxLines=5)
         Row {
             TextButton({ f.clear();search() }) { Text("重置") }
             TextButton({kind="history"}) {Text("历史")}
@@ -186,14 +190,14 @@ private fun Filters(api: Api, f: MutableMap<String,String>, search: ()->Unit) {
                 if(kind=="quick") update("save",JSONObject(f).toString()) else update("clear")
             }) { Text(if(kind=="quick") "保存" else "清空") }
         }
-        saved.forEach { s ->
+        saved.forEachIndexed { index,s ->
             Row(verticalAlignment=Alignment.CenterVertically) {
                 val obj=JSONObject(s)
                 Text(obj.keys().asSequence().joinToString("  "){obj.str(it)},Modifier.weight(1f).clickable {
                     f.clear();obj.keys().forEach{f[it]=obj.str(it)}
                 }.padding(8.dp))
                 if(kind=="quick") TextButton({update("update",JSONObject(f).toString(),s)}) {Text("更新")}
-                if(kind=="quick") TextButton({update("save",s)}) {Text("置顶")}
+                if(kind=="quick" && index>0) TextButton({update("swap",s,saved[index-1])}) {Text("上移")}
                 TextButton({update("delete",s)}) {Text("删除")}
             }
         }

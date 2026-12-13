@@ -9,7 +9,7 @@
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.images" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/image_paths" />
         </provider>
-        <activity android:configChanges="orientation|screenSize|smallestScreenSize"
+        <activity android:launchMode="singleTop" android:configChanges="orientation|screenSize|smallestScreenSize|uiMode"
             android:name=".MainActivity"
             android:exported="true">
             <intent-filter>

@@ -1,5 +1,6 @@
 mod library;
 mod pages;
+mod tags;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
     Url,
@@ -83,6 +84,7 @@ fn session(raw: &str) -> R<String> {
                 *k == key
                     && !v.is_empty()
                     && *v != "0"
+                    && !matches!(*v, "deleted" | "mystery" | "null")
                     && v.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
             })
@@ -202,7 +204,11 @@ fn parse(html: &str, base: &str, detail: Option<V>) -> R<V> {
         }
         let links: Vec<_> = root
             .select(&sel("#gnd a, #gdd a, #gright a"))
-            .filter_map(|a| gallery(a.attr("href")?, base))
+            .filter_map(|a| {
+                let mut linked = gallery(a.attr("href")?, base)?;
+                linked["label"] = json!(txt(a));
+                Some(linked)
+            })
             .collect();
         let comments: Vec<_> = root.select(&sel(".c6")).map(txt).collect();
         let pages: Vec<_> = root
@@ -254,10 +260,27 @@ fn style_url(s: &str) -> Option<&str> {
 fn search(v: &V, base: &str) -> R<Url> {
     let mut u = same("", base)?;
     let mut q = string(v, "query").trim().to_owned();
-    for (zh, en) in TAGS {
-        if q == *zh {
-            q = en.to_string()
+    if q.contains(|c: char| !c.is_ascii()) {
+        if let Some((_, tag)) = tags::matches(v, &q)
+            .into_iter()
+            .find(|(name, _)| name == &q)
+        {
+            q = tag
         }
+    }
+    if let (Ok(min), Ok(max)) = (
+        string(v, "min").parse::<u32>(),
+        string(v, "max").parse::<u32>(),
+    ) {
+        if min > max {
+            return Err("range");
+        }
+    }
+    if string(v, "rating")
+        .parse::<u32>()
+        .is_ok_and(|n| !(1..=5).contains(&n))
+    {
+        return Err("range");
     }
     let lang = string(v, "language");
     if !lang.is_empty() {
@@ -326,6 +349,20 @@ fn searches(v: &V) -> rusqlite::Result<V> {
     let site = format!("{}:{}", string(v, "site"), string(v, "kind"));
     let q = string(v, "entry");
     match string(v, "action") {
+        "swap" => {
+            let tx = db.unchecked_transaction()?;
+            let prev = string(v, "previous");
+            let rank = |key: &str| {
+                tx.query_row(
+                    "SELECT used_at FROM search WHERE owner=? AND site=? AND query=?",
+                    [owner, &site, key],
+                    |r| r.get::<_, i64>(0),
+                )
+            };
+            let (a, b) = (rank(q)?, rank(prev)?);
+            tx.execute("UPDATE search SET used_at=CASE query WHEN ?3 THEN ?5 ELSE ?6 END WHERE owner=?1 AND site=?2 AND query IN (?3,?4)",rusqlite::params![owner,site,q,prev,b,a])?;
+            tx.commit()?;
+        }
         "update" if !q.is_empty() => {
             db.execute(
                 "UPDATE OR REPLACE search SET query=? WHERE owner=? AND site=? AND query=?",
@@ -359,7 +396,7 @@ fn searches(v: &V) -> rusqlite::Result<V> {
 
 fn read(v: &V, op: &str) -> R<V> {
     let base = if v["site"] == "ex" { EX } else { EH };
-    if matches!(op, "step" | "cache" | "library") {
+    if matches!(op, "step" | "ack" | "cache" | "library") {
         return library::run(v, op);
     }
     if op == "network" {
@@ -381,7 +418,10 @@ fn read(v: &V, op: &str) -> R<V> {
     } else {
         session(raw)?
     };
-    if matches!(op, "reader" | "focus" | "preload" | "quota" | "stop") {
+    if matches!(
+        op,
+        "preview_batch" | "reader" | "focus" | "preload" | "quota" | "stop"
+    ) {
         return pages::request(v, op, base, &cookie);
     }
     if op == "remote" {
@@ -421,7 +461,17 @@ fn read(v: &V, op: &str) -> R<V> {
             )?;
             let mut refresh = v.clone();
             refresh["category"] = json!("");
-            return read(&refresh, op);
+            let confirmed = read(&refresh, op)?;
+            let actual = string(&confirmed, "current");
+            if (cat == "favdel" && !actual.is_empty() && actual != "favdel")
+                || (cat != "favdel" && actual != cat)
+            {
+                return Err("favorite_conflict");
+            }
+            return Ok(confirmed);
+        }
+        if !text.contains("favcat") {
+            return Err("unverified");
         }
         let names: Vec<_> = doc.select(&sel(".fp,.favname")).map(txt).collect();
         let current = doc
@@ -468,11 +518,11 @@ fn read(v: &V, op: &str) -> R<V> {
     if op == "web" {
         return Ok(json!({"session":session(raw)?}));
     }
+    if op == "dictionary" {
+        return tags::update(v);
+    }
     if op == "suggest" {
-        let s = string(v, "query").to_lowercase();
-        return Ok(
-            json!({"items":TAGS.iter().filter(|(zh,en)|zh.contains(&s)||en.contains(&s)).collect::<Vec<_>>() }),
-        );
+        return Ok(json!({"items":tags::matches(v,&string(v,"query").to_lowercase())}));
     }
     if op == "link" {
         let url = string(v, "url");
@@ -482,6 +532,9 @@ fn read(v: &V, op: &str) -> R<V> {
         return gallery(url, EH)
             .or_else(|| gallery(url, EX))
             .ok_or("invalid_link");
+    }
+    if op == "image" && string(v, "url").starts_with("local:") {
+        return library::thumb(v, string(v, "url"));
     }
     if op == "image" {
         let u = Url::parse(string(v, "url")).map_err(|_| "invalid_link")?;
@@ -593,9 +646,13 @@ fn read(v: &V, op: &str) -> R<V> {
         let block = string(v, "block").to_lowercase();
         if !block.is_empty() {
             items.retain(|g| {
-                !["title", "uploader", "tags"]
-                    .iter()
-                    .any(|k| g[k].to_string().to_lowercase().contains(&block))
+                !["title", "uploader", "tags", "category"].iter().any(|k| {
+                    block
+                        .lines()
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty() && !b.starts_with('#'))
+                        .any(|b| g[k].to_string().to_lowercase().contains(b))
+                })
             })
         }
     }
@@ -637,6 +694,8 @@ mod tests {
         assert_eq!(validate_home("<input name=PassWord>"), Err("login"));
         assert_eq!(validate_home("Service unavailable"), Err("unverified"));
         assert_eq!(read(&json!({}), "check_ex"), Err("guest"));
+        assert_eq!(search(&json!({"min":"9","max":"2"}), EH), Err("range"));
+        assert_eq!(search(&json!({"rating":"9"}), EH), Err("range"));
         assert!(same("//example.com/", EH).is_err());
         assert!(gallery("https://exhentai.org/g/1/ab/", EH).is_none());
         assert_eq!(parse("<input name='PassWord'>", EH, None), Err("login"));

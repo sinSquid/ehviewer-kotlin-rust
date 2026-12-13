@@ -37,17 +37,23 @@ import androidx.lifecycle.lifecycleScope
 import androidx.compose.ui.draw.clipToBounds
 
 @Composable
-internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
+internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, close: () -> Unit) {
     val activity = androidx.activity.compose.LocalActivity.current as MainActivity
     val notice=LocalNotice.current
     val gallery = data.getJSONObject("gallery")
     val count = maxOf(gallery.optInt("page_count"), start+1)
-    val previews = remember(data) { data.rows("previews") }
-    val batch = remember(data) { data.getJSONArray("previews").toString() }
+    val previews=remember(data){mutableStateMapOf<Int,JSONObject>().apply{data.rows("previews").forEach{put(it.getInt("index"),it)}}}
+    val offline=data.optBoolean("offline")
+    val batch = remember(data) { if(offline)"[]" else data.getJSONArray("previews").toString() }
     val scope = rememberCoroutineScope()
+    val prefs=remember {activity.getSharedPreferences("reading",0)}
     var page by rememberSaveable { mutableIntStateOf(start) }
-    var mode by rememberSaveable { mutableIntStateOf(0) }
-    var original by rememberSaveable { mutableStateOf(false) }
+    val appearance=LocalDisplay.current
+    val display=appearance.value
+    val mode=display.mode()
+    var showDisplay by remember {mutableStateOf(false)}
+    if(showDisplay) DisplaySettingsDialog(display,true,{showDisplay=false}){ saveDisplay(prefs,appearance,it) }
+    var original by rememberSaveable { mutableStateOf(!offline && prefs.getBoolean("original",false)) }
     var marks by remember { mutableStateOf(listOf<String>()) }
     suspend fun updateMarks(action:String="") {
         marks=api.records(action,gallery,page).find{it.str("url")==gallery.str("url")}?.labels("marks").orEmpty()
@@ -55,15 +61,15 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
     LaunchedEffect(Unit){runCatching { updateMarks() }}
     var menu by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
-    var brightness by remember { mutableFloatStateOf(-1f) }
-    var awake by remember { mutableStateOf(true) }
-    var volume by remember { mutableStateOf(true) }
-    var immersive by remember { mutableStateOf(true) }
-    var orientation by remember { mutableIntStateOf(-1) }
+    var brightness by remember { mutableFloatStateOf(prefs.getFloat("brightness",-1f)) }
+    var awake by remember { mutableStateOf(prefs.getBoolean("awake",true)) }
+    var volume by remember { mutableStateOf(prefs.getBoolean("volume",true)) }
+    var immersive by remember { mutableStateOf(prefs.getBoolean("immersive",true)) }
+    var orientation by remember { mutableIntStateOf(prefs.getInt("orientation",-1)) }
     var quota by remember { mutableStateOf("额度未知") }
-    var saving by remember { mutableStateOf<File?>(null) }
+    var saving by remember { mutableStateOf<PageSource?>(null) }
     val reloads=remember(original){mutableStateMapOf<Int,Int>()}
-    val paths = remember(original) { mutableStateMapOf<Int,File>() }
+    val paths = remember(original) { mutableStateMapOf<Int,PageSource>() }
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/*")) { uri ->
         val file = saving
         if (uri != null && file != null) scope.launch {
@@ -92,26 +98,51 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
+    LaunchedEffect(mode,original,awake,volume,immersive,orientation,brightness){
+        prefs.edit().putInt("mode",mode).apply{if(!offline)putBoolean("original",original)}.putBoolean("awake",awake)
+            .putBoolean("volume",volume).putBoolean("immersive",immersive).putInt("orientation",orientation)
+            .putFloat("brightness",brightness).apply()
+    }
+    var backward by remember {mutableStateOf(false)}
     val quality = if(original) "original" else "normal"
     suspend fun request(op:String,index:Int,retry:Boolean=false) = api.call(op,
         "book" to gallery.str("url"), "index" to index.toString(), "count" to count.toString(),
-        "quality" to quality, "previews" to batch, "retry" to if(retry) "yes" else "no")
+        "cap" to activity.getSharedPreferences("ui",0).getString("cap","512").orEmpty(),"offline" to offline.toString(),"backward" to backward.toString(),"quality" to quality, "previews" to batch, "retry" to if(retry) "yes" else "no")
     LaunchedEffect(page,quality) {
         request("focus",page)
         snapshotFlow { paths[page] }.first { it != null }
-        runCatching { api.records("progress",gallery,page) }
+
         delay(200)
         runCatching { request("preload",page) }
     }
     DisposableEffect(api) {
         onDispose { activity.lifecycleScope.launch { runCatching { api.call("stop") } } }
     }
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(Modifier.fillMaxSize().background(display.backdrop.color)) {
+        val margin=if(display.fixedMargin) display.marginDp.dp else (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp*display.marginPercent/100f).dp
         key(mode) {
             val list = rememberLazyListState(page)
             val pager = rememberPagerState(page) { count }
+            var restoring by remember {mutableStateOf(mode==2 && fraction>0 && start==page)}
+            LaunchedEffect(mode,quality){
+                if(restoring){
+                    snapshotFlow { paths[start] }.first { it!=null }
+                    withFrameNanos {}
+                    val h=list.layoutInfo.visibleItemsInfo.firstOrNull{it.index==start}?.size?:0
+                    if(list.firstVisibleItemIndex==start)list.scrollToItem(start,(fraction*h).toInt())
+                    restoring=false
+                }
+                snapshotFlow {
+                    val current=if(mode==2)list.firstVisibleItemIndex else pager.settledPage
+                    val h=list.layoutInfo.visibleItemsInfo.firstOrNull()?.size?:0
+                    val offset=if(mode==2&&h>0)list.firstVisibleItemScrollOffset.toFloat()/h else 0f
+                    if(paths[current]!=null) current to offset else null
+                }.collect { pos->
+                    if(pos!=null) runCatching {api.records("progress",gallery,pos.first,"fraction" to pos.second.toString())}
+                }
+            }
             LaunchedEffect(mode) {
-                snapshotFlow { if(mode==2) list.firstVisibleItemIndex else pager.currentPage }.collect { page=it }
+                snapshotFlow { if(mode==2) list.firstVisibleItemIndex else pager.currentPage }.collect { if(it!=page) backward=it<page;page=it }
             }
             fun jump(i:Int) {
                 if(i !in 0 until count) return
@@ -132,7 +163,7 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
                     LaunchedEffect(refresh){
                         if(refresh>0 && bitmap!=null){
                             try {
-                                val file=File(request("reader",index,true).getString("path"))
+                                val file=PageSource(activity.contentResolver,request("reader",index,true).getString("path"))
                                 bitmap=withContext(Dispatchers.IO){decode(file)}
                                 paths[index]=file
                             } catch(e:CancellationException){throw e}
@@ -143,7 +174,7 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
                         if(bitmap!=null || error.isNotEmpty()) return@LaunchedEffect
                         if(!current) delay(400)
                         try {
-                            val file = File(request("reader",index,attempt>0).getString("path"))
+                            val file = PageSource(activity.contentResolver,request("reader",index,attempt>0).getString("path"))
                             bitmap = withContext(Dispatchers.IO) { decode(file) }
                             paths[index] = file
                         } catch(e:CancellationException) { throw e }
@@ -165,8 +196,8 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
                         .aspectRatio(if(image==null) .72f else image.width.toFloat()/image.height)
                     Box(frame.clipToBounds().onSizeChanged {viewport=it}.then(
                         if(zoom!=null) Modifier else Modifier.readerPinch(image?:index,::zoomAt)
-                        .pointerInput(image,viewport) {
-                            detectTapGestures(onDoubleTap={zoomAt(it,Offset.Zero,2f)},onTap={ p ->
+                        .pointerInput(image,viewport,display.doubleTap) {
+                            detectTapGestures(onDoubleTap=if(display.doubleTap)({zoomAt(it,Offset.Zero,2f)})else null,onTap={ p ->
                                 val dir=if(mode==1) -1 else 1
                                 when {
                                     p.x<size.width*.3 -> jump(page-dir)
@@ -182,12 +213,12 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
                     }
                 }
             }
-            if(mode==2) LazyColumn(state=list) { items(count) { render(it) } }
-            else HorizontalPager(state=pager,reverseLayout=mode==1) { render(it) }
+            if(mode==2) LazyColumn(state=list,modifier=Modifier.padding(horizontal=margin)) { items(count) { render(it) } }
+            else HorizontalPager(state=pager,modifier=Modifier.padding(horizontal=margin),reverseLayout=mode==1) { render(it) }
             var bookmarks by remember {mutableStateOf(false)}
             if(bookmarks) JasmineDialog("本书书签",{bookmarks=false},scrollable=true){
                 if(marks.isEmpty()) Text("暂无书签")
-                marks.forEach{p->TextButton({jump(p.toInt());bookmarks=false;menu=false}){Text("第 ${p.toInt()+1} 页")}}
+                marks.forEach{p->TextButton({jump(p.toInt());bookmarks=false;menu=false}){previews[p.toInt()]?.let{Cover(api,it.str("thumbnail"),Modifier.size(40.dp,51.dp),it.optJSONArray("crop"))};Text("第 ${p.toInt()+1} 页")}}
             }
             if(menu) {
                 val controlInsets=WindowInsets.safeDrawing
@@ -221,7 +252,7 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
                         onValueChangeFinished={drag?.let {jump(it.toInt())};drag=null})
                     if(settings) {
                         LaunchedEffect(Unit) {
-                            if(api.session.isNotEmpty()) runCatching {
+                            if(!offline && api.session.isNotEmpty()) runCatching {
                                 val q=api.call("quota")
                                 quota="已用 "+q.str("used")+" · 剩余 "+q.str("left")
                             }
@@ -231,7 +262,8 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
                             Slider(brightness.coerceAtLeast(0f),{brightness=it.coerceAtLeast(.02f)},Modifier.weight(1f))
                             TextButton({brightness=-1f}) {Text("系统")}
                         }
-                        ReaderSwitch("原图",original,true){original=it}
+                        TextButton({showDisplay=true}){Text("外观与阅读偏好")}
+                        ReaderSwitch("原图",original,!offline){original=it}
                         ReaderSwitch("音量键翻页",volume,true){volume=it}
                         ReaderSwitch("保持常亮",awake,true){awake=it}
                         ReaderSwitch("沉浸模式",immersive,true){immersive=it}
@@ -242,14 +274,14 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
                             val file=paths[page]
                             TextButton({
                                 saving=file
-                                saver.launch("EH-${gallery.str("gid")}-${page+1}."+extension(file!!))
+                                scope.launch { val ext=withContext(Dispatchers.IO){runCatching {extension(file!!)}.getOrDefault("img")};saver.launch("EH-${gallery.str("gid")}-${page+1}.$ext") }
                             },enabled=file!=null){Text("保存")}
                             TextButton({
                                 scope.launch {
                                     runCatching {
                                         val out=withContext(Dispatchers.IO){
                                             val dir=File(activity.cacheDir,"shared").apply{mkdirs()}
-                                            file!!.copyTo(File(dir,"${gallery.str("gid")}-${page+1}."+extension(file)),true)
+                                            file!!.copyTo(File(dir,"${gallery.str("gid")}-${page+1}."+extension(file)))
                                         }
                                         val uri=FileProvider.getUriForFile(activity,activity.packageName+".images",out)
                                         val intent=Intent(Intent.ACTION_SEND).setType("image/*")
@@ -260,12 +292,19 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
                             },enabled=file!=null){Text("分享")}
                             Text(quota,Modifier.align(Alignment.CenterVertically))
                         }
-                    } else {
+                    } else if(display.thumbnails) {
                         val thumbnails=rememberLazyListState(page)
                         LaunchedEffect(page){if(thumbnails.layoutInfo.visibleItemsInfo.none{it.index==page}) thumbnails.scrollToItem(page)}
+                        LaunchedEffect(thumbnails.firstVisibleItemIndex,page){
+                            delay(180)
+                            val missing=thumbnails.layoutInfo.visibleItemsInfo.firstOrNull{!previews.containsKey(it.index)}
+                            if(!offline && missing!=null)runCatching{
+                                request("preview_batch",missing.index).rows("items").forEach{previews[it.getInt("index")]=it}
+                            }
+                        }
                         LazyRow(state=thumbnails,horizontalArrangement=Arrangement.spacedBy(4.dp)){
                             items(count){ i->
-                                val p=previews.find{it.optInt("index")==i}
+                                val p=previews[i]
                                 Box(Modifier.size(48.dp).then(if(i==page) Modifier.border(2.dp,MaterialTheme.colorScheme.primary,RoundedCornerShape(5.dp)) else Modifier)
                                     .clickable{jump(i);menu=false}.semantics{contentDescription="跳到第 ${i+1} 页"}.padding(3.dp),contentAlignment=Alignment.Center){
                                     if(p==null) Text("${i+1}") else Cover(api,p.str("thumbnail"),Modifier.fillMaxSize(),p.optJSONArray("crop"))
@@ -275,7 +314,7 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
                     }
                     Row(Modifier.fillMaxWidth().heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically){
                         ShelfIconButton(JasmineGlyph.Refresh,"刷新当前页",paths.containsKey(page)){reloads[page]=(reloads[page]?:0)+1}
-                        TextButton({mode=(mode+1)%3}){Text(listOf("向右","向左","纵滚")[mode])}
+                        TextButton({showDisplay=true}){Text(listOf("向右","向左","纵滚")[mode])}
                         Text("${(drag?.toInt()?:page)+1}/$count",Modifier.weight(1f))
                         val marked=page.toString() in marks
                         ShelfIconButton(if(marked) JasmineGlyph.BookmarkFilled else JasmineGlyph.Bookmark,if(marked)"移除当前页书签" else "添加当前页书签"){
@@ -287,27 +326,27 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, close: () -> Unit) {
                 }
             }
             }
-            else Text("${page+1} / $count",Modifier.align(Alignment.BottomEnd).safeDrawingPadding()
+            else if(display.showPageNumber) Text("${page+1} / $count",Modifier.align(Alignment.BottomEnd).safeDrawingPadding()
                 .background(Color.Black.copy(alpha=.6f)).padding(6.dp),color=Color.White,style=MaterialTheme.typography.labelSmall)
         }
     }
 }
 
-private fun extension(file:File):String {
+private fun extension(file:PageSource):String {
     val o=BitmapFactory.Options().apply { inJustDecodeBounds=true }
-    BitmapFactory.decodeFile(file.path,o)
+    file.decode(o)
     return o.outMimeType?.substringAfter('/') ?: "jpg"
 }
 
-private fun decode(file:File):ReaderPage {
+private fun decode(file:PageSource):ReaderPage {
     val o=BitmapFactory.Options().apply { inJustDecodeBounds=true }
-    BitmapFactory.decodeFile(file.path,o)
+    file.decode(o)
     val width=o.outWidth
     val height=o.outHeight
     o.inSampleSize = 1
     while(maxOf(o.outHeight,o.outWidth)/o.inSampleSize>4096) o.inSampleSize*=2
     o.inJustDecodeBounds=false
-    return ReaderPage(file,BitmapFactory.decodeFile(file.path,o) ?: error("解码失败"),width,height)
+    return ReaderPage(file,file.decode(o) ?: error("解码失败"),width,height)
 }
 
 @Composable

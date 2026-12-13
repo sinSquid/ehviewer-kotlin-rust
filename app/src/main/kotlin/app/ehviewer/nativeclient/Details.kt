@@ -40,7 +40,7 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, b
     fun update(op:String, g:JSONObject) {
         scope.launch {
             try {
-                val rows=api.records(op,g,0,"detail" to data.toString(),"folder" to ctx.getSharedPreferences("ui",0).getString("folder","").orEmpty())
+                val rows=api.records(op,g,0,"detail" to data.toString(),"tree" to ctx.getSharedPreferences("ui",0).getString("tree-"+api.storageScope,"").orEmpty(),"folder" to ctx.getSharedPreferences("ui",0).getString("folder","").orEmpty())
                 record=rows.find {it.str("url")==g.str("url")}
                 if(op=="enqueue") {schedule(ctx,api.site); notice.show("已加入下载")}
             } catch(_:Exception){notice.show("本地操作失败")}
@@ -80,7 +80,7 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, b
     val current = data
     val start = target
     if (start != null && current != null) {
-        Reader(api, current, start) { target = null }
+        Reader(api, current, start, if(record?.optInt("page",-1)==start)record?.optDouble("fraction",0.0)?.toFloat()?:0f else 0f) { target = null }
         return
     }
     Column(Modifier.safeDrawingPadding().padding(horizontal=jasmineGutter)) {
@@ -131,7 +131,7 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, b
                             TextButton({search("uploader:"+g.str("uploader"))}){Text("同上传者")}
                         }
                         3 -> {
-                            d.rows("related").forEach{r->TextButton({url=r.str("url");section=0}){Text("关联画廊 "+r.str("gid"))}}
+                            d.rows("related").forEach{r->TextButton({url=r.str("url");section=0}){Text(r.str("label").ifEmpty{"关联画廊 "+r.str("gid")})}}
                             TextButton({search(g.str("title").substringBefore("(").trim())}){Text("相似画廊")}
                         }
                     }

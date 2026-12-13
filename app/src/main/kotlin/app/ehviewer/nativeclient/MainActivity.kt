@@ -40,6 +40,14 @@ class MainActivity : ComponentActivity() {
             if(ask!=null){validating=true;verify.launch(ask)}else finish()
         }
     }
+    private var incoming by mutableStateOf<android.content.Intent?>(null)
+    override fun onNewIntent(intent:android.content.Intent) {
+        super.onNewIntent(intent)
+        if(intent.action==android.content.Intent.ACTION_VIEW && intent.data!=null) {
+            setIntent(intent)
+            incoming=intent
+        }
+    }
     var volumeTurn: ((Int) -> Unit)? = null
 
     override fun onKeyDown(keyCode:Int,event:android.view.KeyEvent):Boolean {
@@ -69,12 +77,19 @@ class MainActivity : ComponentActivity() {
                 }
             }
             val notice=remember { JasmineToastState() }
-            JasmineTheme(isSystemInDarkTheme()) {
-                CompositionLocalProvider(LocalNotice provides notice) {
+            val display=remember {
+                val prefs=getSharedPreferences("reading",0)
+                val saved=DisplaySettings.decode(prefs.getString("appearance",null))
+                mutableStateOf(saved.copy(direction=when(prefs.getInt("mode",saved.mode())){
+                    0->ReaderDirection.LeftToRight;1->ReaderDirection.RightToLeft;else->ReaderDirection.Vertical
+                }))
+            }
+            JasmineTheme(when(display.value.theme){AppTheme.Auto->isSystemInDarkTheme();AppTheme.Dark->true;AppTheme.Light->false}) {
+                CompositionLocalProvider(LocalNotice provides notice,LocalDisplay provides display) {
                 Box(Modifier.fillMaxSize()) {
                 when(state) {
                     null -> JasminePageLoading()
-                    "就绪" -> Surface { Browser(intent.dataString) }
+                    "就绪" -> Surface { key(incoming){ Browser(intent.dataString) } }
                     else -> Text(state.orEmpty(),Modifier.safeDrawingPadding())
                 }
                 JasmineToastHost(notice)

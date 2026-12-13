@@ -6,10 +6,23 @@ use std::{
 };
 
 static KEYS: LazyLock<Mutex<HashMap<u64, String>>> = LazyLock::new(Default::default);
+static READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) fn foreground_busy() -> bool {
+    READING.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+struct Foreground;
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        READING.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
 static POSITION: Mutex<Option<(u64, usize)>> = Mutex::new(None);
 
 fn page_html(text: &str, original: bool) -> R<(String, Option<String>)> {
-    if text.contains("exceeded your image limit") || text.contains("509.gif") {
+    if text.contains("temporarily banned")
+        || text.contains("exceeded your image limit")
+        || text.contains("509.gif")
+    {
         return Err("limit");
     }
     let doc = Html::parse_document(text);
@@ -171,7 +184,11 @@ fn locate(v: &V, g: &V, index: usize, base: &str) -> R<V> {
         let items = batch.as_array().ok_or("parse")?;
         if let Some(found) = items.iter().find(matches) {
             same(string(found, "url"), base)?;
-            return Ok(found.clone());
+            return if v["op"] == "preview_batch" {
+                Ok(json!({"items":items}))
+            } else {
+                Ok(found.clone())
+            };
         }
         if items.is_empty() {
             break;
@@ -205,6 +222,10 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
         *POSITION.lock().unwrap() = None;
         return Ok(json!({}));
     }
+    let _reader = (op == "reader" && v["downloading"] != "yes").then(|| {
+        READING.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Foreground
+    });
     let g = gallery(string(v, "book"), base).ok_or("invalid_link")?;
     let gid = g["gid"].as_u64().unwrap();
     let index = string(v, "index")
@@ -215,6 +236,11 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
         .map_err(|_| "invalid_page")?;
     if index >= total {
         return Err("invalid_page");
+    }
+    if op == "preview_batch" {
+        let mut query = v.clone();
+        query["batch"] = json!([]);
+        return locate(&query, &g, index, base);
     }
     let original = v["quality"] == "original";
     let mut hash = DefaultHasher::new();
@@ -231,14 +257,26 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
         *POSITION.lock().unwrap() = Some((book, index));
         return Ok(json!({}));
     }
-    if op == "preload" && (!current() || original || index + 1 >= total) {
+    let adjacent = if v["backward"] == "true" {
+        index.checked_sub(1)
+    } else {
+        index.checked_add(1).filter(|i| *i < total)
+    };
+    if op == "preload" && (!current() || original || adjacent.is_none()) {
         return Ok(json!({}));
     }
-    let target = if op == "preload" { index + 1 } else { index };
+    let target = if op == "preload" {
+        adjacent.unwrap_or(index)
+    } else {
+        index
+    };
     if !original && v["downloading"] != "yes" {
         if let Some(file) = super::library::offline(v, gid, target) {
             return Ok(json!({"path":file}));
         }
+    }
+    if v["offline"] == "true" {
+        return Err("missing");
     }
     let path = at(target);
     let result = || json!({"path":path});
@@ -302,6 +340,9 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
                         fs::write(&tmp, bytes)
                             .and_then(|_| fs::rename(tmp, &path))
                             .map_err(|_| "storage")?;
+                        if v["downloading"] != "yes" {
+                            let _ = super::library::run(v, "cache");
+                        }
                         return Ok(result());
                     }
                     Err(
@@ -350,6 +391,27 @@ mod tests {
         assert_eq!(page_html(page, false).unwrap().1.as_deref(), Some("abc"));
         assert_eq!(page_html(page, true), Err("original"));
         assert_eq!(page_html("509.gif", false), Err("limit"));
+        assert_eq!(
+            page_html("This IP address has been temporarily banned", false),
+            Err("limit")
+        );
+    }
+    #[test]
+    #[ignore]
+    fn cross_group() {
+        let list = read(
+            &json!({"query":"landscape","exclude":"767","min":"100"}),
+            "list",
+        )
+        .unwrap();
+        let first = &list["items"][0];
+        let detail = read(first, "detail").unwrap();
+        let index = detail["previews"].as_array().unwrap().len();
+        let total = detail["gallery"]["page_count"].as_u64().unwrap() as usize;
+        assert!(index > 0 && total > index);
+        let req = json!({"op":"preview_batch","index":index.to_string(),"book":first["url"],"count":total.to_string()});
+        let result = read(&req, "preview_batch").unwrap();
+        assert_eq!(result["items"][0]["index"], index);
     }
     #[test]
     #[ignore]

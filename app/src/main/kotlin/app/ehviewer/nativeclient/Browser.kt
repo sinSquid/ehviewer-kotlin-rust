@@ -27,15 +27,28 @@ internal fun JSONObject.labels(k: String) = optJSONArray(k)?.let { a -> List(a.l
 
 internal class ApiError(val code:String, message:String): Exception(message)
 
-internal class Api(val site: String, val session: String, val db: String) {
+internal class Api(val site: String, val session: String, val db: String, private val resolver:ContentResolver?=null) {
+    val storageScope = "$site-"+session.substringBefore(";").substringAfter("=").ifEmpty{"guest"}
     private val covers = object: android.util.LruCache<String,android.graphics.Bitmap>(24*1024*1024) {
         override fun sizeOf(key:String,value:android.graphics.Bitmap)=value.allocationByteCount
     }
     fun cachedCover(url:String,size:androidx.compose.ui.unit.IntSize)=covers.get("$url:$size")
+    suspend fun decodeCover(url:String):android.graphics.Bitmap? {
+        val response=call("image","url" to url)
+        if(response.has("path")){
+            val path=PageSource(requireNotNull(resolver),response.getString("path"))
+            val options=BitmapFactory.Options().apply{inJustDecodeBounds=true;inSampleSize=1}
+            path.decode(options)
+            while(maxOf(options.outWidth,options.outHeight)/options.inSampleSize>640) options.inSampleSize*=2
+            options.inJustDecodeBounds=false
+            return path.decode(options)
+        }
+        val bytes=Base64.decode(response.getString("bytes"),0)
+        return BitmapFactory.decodeByteArray(bytes,0,bytes.size)
+    }
     suspend fun cover(url:String,size:androidx.compose.ui.unit.IntSize)=withContext(Dispatchers.IO) {
         if(url.isBlank()) return@withContext null
-        val bytes=Base64.decode(call("image","url" to url).getString("bytes"),0)
-        BitmapFactory.decodeByteArray(bytes,0,bytes.size)?.also {covers.put("$url:$size",it)}
+        decodeCover(url)?.also {covers.put("$url:$size",it)}
     }
     suspend fun call(op: String, vararg fields: Pair<String,String>): JSONObject = withContext(Dispatchers.IO) {
         val payload = JSONObject().put("version", VERSION).put("op", op).put("site", site)
@@ -47,6 +60,8 @@ internal class Api(val site: String, val session: String, val db: String) {
             "image_connect" -> "图片服务器连接失败"
             "image_server" -> "图片服务器暂不可用"
             "unverified" -> "暂时无法验证 EH 会话"
+            "favorite_conflict" -> "站点收藏尚未同步，请刷新确认"
+            "range" -> "请核对页数范围和评分（1～5）"
             "timeout" -> "连接超时"
             "original" -> "原图不可用，请切换普通图"
             "preview_missing" -> "无法获取这一页的链接"
@@ -58,6 +73,7 @@ internal class Api(val site: String, val session: String, val db: String) {
             "limit" -> "站点访问额度已用尽"
             "parse" -> "无法解析站点数据"
             "invalid_link" -> "无效画廊链接"
+            "missing" -> "离线文件缺失，请在下载队列修复"
             "storage" -> "无法读取本地记录"
             else -> "网络请求失败"
         })
@@ -71,8 +87,7 @@ internal fun Cover(api: Api, url: String, modifier: Modifier, crop: JSONArray? =
         if (url.isBlank()) return@produceState
         value = withContext(Dispatchers.IO) {
             runCatching {
-                val bytes = Base64.decode(api.call("image","url" to url).getString("bytes"),0)
-                val b = BitmapFactory.decodeByteArray(bytes,0,bytes.size) ?: return@runCatching null
+                val b = api.decodeCover(url) ?: return@runCatching null
                 if (crop != null && crop.length() >= 3) {
                     val x = kotlin.math.abs(crop.optInt(2))
                     val w = crop.optInt(0)
@@ -141,7 +156,7 @@ internal fun Browser(link: String?) {
         session = stored
     }
     if (session == null) { JasminePageLoading(); return }
-    val api = remember(session,site) { Api(site,session!!,db) }
+    val api = remember(session,site) { Api(site,session!!,db,context.contentResolver) }
     fun replace(value: String) {
         scope.launch {
             try {
@@ -189,6 +204,7 @@ private fun Login(api: Api, close: ()->Unit, done: (String)->Unit) {
                 val auth = if (cookie == null) api.call("signin","user" to user,"password" to password)
                     else api.call("web","session" to cookie)
                 val value = auth.getString("session")
+                if(cookie==null) api.call("validate","session" to value)
                 done(value)
             } catch (e: Exception) { error = e.message.orEmpty() }
             finally { busy = false }
@@ -224,10 +240,17 @@ private fun Login(api: Api, close: ()->Unit, done: (String)->Unit) {
                 webViewClient = object: WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
                         request.url.scheme != "https" || request.url.host !in setOf("forums.e-hentai.org","e-hentai.org")
+                    override fun onReceivedError(view:WebView,request:WebResourceRequest,failure:WebResourceError) {
+                        if(request.isForMainFrame) error="网页连接失败，请检查系统代理和网络"
+                    }
                     override fun onPageFinished(view: WebView, url: String) {
                         if (!url.startsWith("https://forums.e-hentai.org/")) return
                         val cookie = CookieManager.getInstance().getCookie("https://forums.e-hentai.org/").orEmpty()
-                        if (cookie.contains("ipb_pass_hash=")) submit(cookie)
+                        if (cookie.contains("ipb_pass_hash=") && cookie.contains("ipb_member_id=")) {
+                            view.evaluateJavascript("""!!document.querySelector('a[href*="CODE=03"]')""") { logged ->
+                                if (logged=="true" && view.url==url && !busy) submit(cookie)
+                            }
+                        }
                     }
                 }
                 loadUrl("https://forums.e-hentai.org/index.php?act=Login&CODE=00")

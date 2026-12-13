@@ -165,9 +165,9 @@ private fun DrawScope.scaledImage(image: ImageBitmap, origin: Offset, width: Flo
 }
 
 @Suppress("DEPRECATION")
-private suspend fun decodeTile(file: File, crop: IntRect): Tile? = withContext(Dispatchers.IO) {
+private suspend fun decodeTile(file: PageSource, crop: IntRect): Tile? = withContext(Dispatchers.IO) {
     try {
-        val decoder = BitmapRegionDecoder.newInstance(file.absolutePath, false) ?: return@withContext null
+        val decoder = file.inputStream().use { BitmapRegionDecoder.newInstance(it, false) } ?: return@withContext null
         try {
             var sample = 1
             while (crop.width / sample > 2048 || crop.height / sample > 2048 ||
@@ -189,4 +189,4 @@ private suspend fun decodeTile(file: File, crop: IntRect): Tile? = withContext(D
     }
 }
 
-internal data class ReaderPage(val file:java.io.File,val bitmap:android.graphics.Bitmap,val width:Int,val height:Int)
+internal data class ReaderPage(val file:PageSource,val bitmap:android.graphics.Bitmap,val width:Int,val height:Int)
