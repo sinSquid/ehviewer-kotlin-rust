@@ -22,8 +22,8 @@ import kotlinx.coroutines.*
 import org.json.*
 
 @Composable
-internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, back: ()->Unit, search: (String)->Unit) {
-    var url by remember { mutableStateOf(initial) }
+internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, remoteUpdated:()->Unit, back: ()->Unit, search: (String)->Unit) {
+    var url by rememberSaveable { mutableStateOf(initial) }
     var data by remember { mutableStateOf<JSONObject?>(null) }
     var error by remember { mutableStateOf("") }
     var retry by remember { mutableIntStateOf(0) }
@@ -33,6 +33,7 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, b
     val scope=rememberCoroutineScope()
     var record by remember {mutableStateOf<JSONObject?>(origin)}
     var remote by remember {mutableStateOf<JSONObject?>(null)}
+    var download by remember {mutableStateOf(false)}
     var sending by remember {mutableStateOf(false)}
     val ctx=LocalContext.current
     val notice=LocalNotice.current
@@ -50,7 +51,11 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, b
         if(sending)return
         sending=true
         scope.launch {
-            try { remote=api.call("remote","book" to canonical,"category" to category) }
+            try {
+                val refreshed=api.call("remote","book" to canonical,"category" to category)
+                if(category.isNotBlank()) remoteUpdated()
+                if(category.isBlank() || remote!=null) remote=refreshed
+            }
             catch(e:Exception){notice.show(e.message.orEmpty())}
             finally{sending=false}
         }
@@ -70,7 +75,7 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, b
         data=null
 
         try {
-            data=if(origin!=null && origin.str("state").isNotEmpty() && url==initial)
+            data=if(origin!=null && origin.str("state")=="complete" && url==initial)
                 api.call("library","action" to "offline","entry" to origin.toString())
                 else api.call("detail","url" to url)
         }
@@ -99,6 +104,11 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, b
             return@Column
         }
         val g=d.getJSONObject("gallery")
+        if(download) ConfirmAction("下载整本画廊？","《${g.str("title")}》共 ${g.str("page_count")} 页，将加入下载队列。",
+            "确认下载",{download=false},destructive=false){
+            download=false
+            update("enqueue",g)
+        }
         val previews=d.rows("previews")
         val comments=d.labels("comments")
         var section by rememberSaveable { mutableIntStateOf(0) }
@@ -110,7 +120,7 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, b
                     val favorite=record?.optBoolean("favorite")==true
                     val authors=d.labels("tags").filter{it.startsWith("artist:")}
                     AlbumOverview(g,api,authors,saved,favorite,previews.isNotEmpty(),{target=it},search,
-                        {favorite()},{update(if(favorite)"unfavorite" else "favorite",g)},{update("enqueue",g)})
+                        {favorite()},{update(if(favorite)"unfavorite" else "favorite",g)},{download=true})
                     Row(Modifier.horizontalScroll(rememberScrollState())) {
                         d.labels("tags").forEach{tag-> JasmineTab(tag,false,{search(tag)})}
                     }

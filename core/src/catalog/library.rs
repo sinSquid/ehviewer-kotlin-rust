@@ -168,18 +168,22 @@ fn mutate(v: &V) -> Db<V> {
                             .collect::<String>(),
                     )
                     .join(id.to_string());
-                tx.execute("INSERT INTO download(gallery_id,state,directory,total,detail,tree) VALUES(?,'queued',?,?,?,?) ON CONFLICT(gallery_id) DO UPDATE SET state='queued',done=0",params![id,dir.to_string_lossy(),n,detail.to_string(),string(v,"tree")])?;
+                tx.execute("INSERT INTO download(gallery_id,state,directory,total,detail,tree) VALUES(?,'queued',?,?,?,?) ON CONFLICT(gallery_id) DO UPDATE SET state='queued',done=0 WHERE download.state IN ('cancelled','failed','blocked','paused')",params![id,dir.to_string_lossy(),n,detail.to_string(),string(v,"tree")])?;
             }
-            "pause" | "cancel" | "resume" => {
+            "pause" | "cancel" | "resume" | "repair" => {
                 tx.execute(
-                    "UPDATE download SET state=?1,done=CASE WHEN ?1=\x27queued\x27 THEN 0 ELSE done END WHERE gallery_id=?2",
+                    "UPDATE download SET state=?1,done=CASE WHEN ?1=\x27queued\x27 THEN 0 ELSE done END WHERE gallery_id=?2 AND (
+                        (?3='pause' AND state='queued') OR
+                        (?3='cancel' AND state IN ('queued','paused','failed','blocked')) OR
+                        (?3='resume' AND state IN ('paused','cancelled','failed','blocked')) OR
+                        (?3='repair' AND state='complete'))",
                     params![
                         match action {
                             "pause" => "paused",
                             "cancel" => "cancelled",
                             _ => "queued",
                         },
-                        id
+                        id, action
                     ],
                 )?;
             }
@@ -477,6 +481,12 @@ mod tests {
         mutate(&v).unwrap();
         assert_eq!(acknowledge(&v).unwrap()["accepted"], true);
         assert_eq!(acknowledge(&v).unwrap()["accepted"], false);
+        for action in ["cancel","pause","resume","enqueue"] {
+            v["action"]=json!(action);
+            let record=mutate(&v).unwrap();
+            assert_eq!(record["items"][0]["state"],"complete");
+            assert_eq!(record["items"][0]["done"],1);
+        }
         assert_eq!(
             offline(&v, 2, 0).unwrap(),
             PathBuf::from("content://test/0")

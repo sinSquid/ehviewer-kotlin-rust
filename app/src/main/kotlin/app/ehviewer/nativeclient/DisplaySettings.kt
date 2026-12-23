@@ -133,11 +133,19 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, inReader: Boolean, cl
             TextButton(enabled = !busy, onClick = { option = option.copy(startupImage = null) }) { Text("移除启动图") }
         }
         Text("阅读与操作", style = MaterialTheme.typography.labelLarge)
+        PreferenceSelect("阅读模式", ReaderLayout.entries.map { it to it.label }, option.layout, !busy) { option = option.copy(layout = it) }
         PreferenceSelect("阅读方向", ReaderDirection.entries.map { it to it.label }, option.direction, !busy) { option = option.copy(direction = it) }
         ReaderSwitch("显示阅读进度", option.showPageNumber, !busy) { option = option.copy(showPageNumber = it) }
         ReaderSwitch("显示缩略图条", option.thumbnails, !busy) { option = option.copy(thumbnails = it) }
         ReaderSwitch("双击放大与还原", option.doubleTap, !busy) { option = option.copy(doubleTap = it) }
         ReaderAppearance(option, !busy) { option = it }
+        Text("图片预载", style = MaterialTheme.typography.labelLarge)
+        SettingsNumberSelect("在线预载距离", DisplaySettings.screenOptions, option.onlineScreens, !busy, "屏", false) {
+            option = option.copy(onlineScreens = it)
+        }
+        SettingsNumberSelect("本地预载距离", DisplaySettings.screenOptions, option.offlineScreens, !busy, "屏", false) {
+            option = option.copy(offlineScreens = it)
+        }
     }
 }
 
@@ -230,4 +238,18 @@ internal fun DisplaySettings.mode()=when(direction){
 internal fun saveDisplay(prefs:android.content.SharedPreferences, state:MutableState<DisplaySettings>, option:DisplaySettings){
     prefs.edit().putString("appearance",option.encode()).putInt("mode",option.mode()).apply()
     state.value=option
+}
+
+@Composable
+internal fun SettingsNumberSelect(label: String, options: List<Int>, selected: Int, enabled: Boolean,
+    unit: String, saving: Boolean, onSelect: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        if (saving) JasmineLoadingDots("正在保存$label")
+        JasmineSelect(options.map { it to if (it == 0) "关闭" else "$it $unit" },
+            selected, plain = true, enabled = enabled && !saving, spacing = JasmineSelectSpacing.Compact) {
+            if (it != selected) onSelect(it)
+        }
+    }
 }

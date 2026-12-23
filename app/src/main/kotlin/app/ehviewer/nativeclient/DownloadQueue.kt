@@ -159,15 +159,9 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
         }
     }
     removing?.let { selected ->
-        JasmineDialog("取消未完成下载？", { if(!busy) removing=null }, dismissEnabled=!busy, toast=toast,
-            actions={ dismiss ->
-                TextButton(enabled=!busy,onClick=dismiss){Text("返回")}
-                Button(enabled=!busy,onClick={act {cancel(selected.map{it.key});removing=null}},
-                    colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)) {Text("确认取消")}
-            }) {
-            val target = if (selected.size == 1) "「${selected.first().albumTitle}」"
-                else "「${selected.first().albumTitle}」所选的 ${selected.size} 个未完成任务"
-            Text("取消${target}的下载，保留已下载的文件。")
+        ConfirmAction("取消下载？","《${selected.first().albumTitle}》\n保留已下载的文件。",
+            "确认取消",{removing=null},busy=busy) {
+            act {cancel(selected.map{it.key});removing=null}
         }
     }
 }

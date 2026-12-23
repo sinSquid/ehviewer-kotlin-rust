@@ -7,9 +7,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,4 +80,41 @@ internal fun ActionDialog(
     dismissButton:(@Composable ()->Unit)?=null, confirmButton:@Composable ()->Unit,
 ) {
     JasmineDialog(title,onDismiss,actions={dismissButton?.invoke();confirmButton()}) { text?.invoke() }
+}
+
+@Composable
+internal fun ConfirmAction(
+    title: String, message: String, action: String,
+    onDismiss: () -> Unit, busy: Boolean = false, destructive: Boolean = true,
+    onConfirm: () -> Unit,
+) {
+    JasmineModal(
+        onDismissRequest = onDismiss,
+        dismissEnabled = !busy,
+        layout = ModalLayout(width = ModalSize.Fraction(0.80f)),
+        glass = ModalGlassStyle(fillOpacity = 0.85f),
+        scrollBody = true,
+    ) { dismiss ->
+        Column(
+            Modifier.fillMaxWidth().heightIn(min = 190.dp).padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            JasmineDialogTitle(title)
+            Text(
+                message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = dismiss, enabled = !busy) { Text("取消") }
+                TextButton(onClick = onConfirm, enabled = !busy) {
+                    Text(action, color = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                }
+            }
+        }
+    }
 }

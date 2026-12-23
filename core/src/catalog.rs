@@ -1,3 +1,4 @@
+mod auth;
 mod library;
 mod pages;
 mod tags;
@@ -484,36 +485,7 @@ fn read(v: &V, op: &str) -> R<V> {
         return searches(v).map_err(|_| "storage");
     }
     if op == "signin" {
-        let referer = format!("{FORUM}0");
-        let r = client()
-            .post(format!("{FORUM}1"))
-            .header("Referer", &referer)
-            .header("Origin", "https://forums.e-hentai.org")
-            .form(&[
-                ("referer", referer.as_str()),
-                ("b", ""),
-                ("bt", ""),
-                ("UserName", string(v, "user")),
-                ("PassWord", string(v, "password")),
-                ("CookieDate", "1"),
-            ])
-            .send()
-            .map_err(|_| "network")?;
-        if r.status().as_u16() == 403 {
-            return Err("forum_denied");
-        }
-        if r.status().as_u16() == 429 {
-            return Err("limit");
-        }
-        if r.status().is_server_error() {
-            return Err("network");
-        }
-        let raw = r
-            .cookies()
-            .map(|c| format!("{}={}", c.name(), c.value()))
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Ok(json!({"session":session(&raw)?}));
+        return auth::signin(v);
     }
     if op == "web" {
         return Ok(json!({"session":session(raw)?}));

@@ -13,6 +13,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -56,6 +57,13 @@ internal class Api(val site: String, val session: String, val db: String, privat
         fields.forEach { (key,value) -> payload.put(key,value) }
         val response = JSONObject(NativeCore.request(payload.toString()) ?: "{}")
         response.optJSONObject("data") ?: throw ApiError(response.str("error"),when(response.str("error")) {
+            "credentials" -> "账号或密码不正确"
+            "forum_network" -> "论坛登录请求中断，请检查网络"
+            "forum_redirect" -> "论坛登录跳转异常，请使用网页登录"
+            "forum_session" -> "未收到完整登录会话，请使用网页登录"
+            "forum_challenge" -> "论坛要求安全验证，请使用网页登录"
+            "forum_post_denied" -> "论坛拒绝登录请求（403），请使用网页登录"
+            "forum_redirect_denied" -> "登录跳转被拒绝（403），请使用网页登录"
             "forum_denied" -> "论坛拒绝了账密请求，请使用网页登录"
             "image_connect" -> "图片服务器连接失败"
             "image_server" -> "图片服务器暂不可用"
@@ -73,7 +81,7 @@ internal class Api(val site: String, val session: String, val db: String, privat
             "limit" -> "站点访问额度已用尽"
             "parse" -> "无法解析站点数据"
             "invalid_link" -> "无效画廊链接"
-            "missing" -> "离线文件缺失，请在下载队列修复"
+            "missing" -> "离线文件缺失，请在离线书架的管理菜单中校验并修复"
             "storage" -> "无法读取本地记录"
             else -> "网络请求失败"
         })
@@ -157,7 +165,11 @@ internal fun Browser(link: String?) {
     }
     if (session == null) { JasminePageLoading(); return }
     val api = remember(session,site) { Api(site,session!!,db,context.contentResolver) }
+    var confirmLogout by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
     fun replace(value: String) {
+        if (saving) return
+        saving=true
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { vault.replaceAccount(value.ifEmpty { null }) }
@@ -165,60 +177,79 @@ internal fun Browser(link: String?) {
                 session = value
                 external = null
                 login = false
-                if (value.isEmpty()) switch("eh")
-            } catch (_: Exception) { message("会话保存失败") }
+                confirmLogout=false
+                if (value.isEmpty()) switch("eh") else message("登录成功")
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { message("会话保存失败") }
+            finally { saving=false }
         }
     }
-    key(api) {
+    key(api.storageScope) {
         var checking by remember { mutableStateOf(false) }
-        Feed(api,external,{external=null},{
-            if(site=="ex") switch("eh")
-            else if(!checking) scope.launch {
-                checking=true
-                try {
-                    if(allowEx(api.session) && session==api.session && !login) switch("ex")
-                } finally { checking=false }
-            }
-        },
-            { if (session.isNullOrEmpty()) login = true else replace("") })
+        val blur = if (canBlurBackdrop) LocalJasmineModalBackdrop.current?.radius else null
+        Box(if (blur != null && blur > 0.dp) Modifier.blur(blur) else Modifier) {
+            Feed(api,external,{external=null},{
+                if(site=="ex") switch("eh")
+                else if(!checking) scope.launch {
+                    checking=true
+                    try {
+                        if(allowEx(api.session) && session==api.session && !login) switch("ex")
+                    } finally { checking=false }
+                }
+            },
+                { if (session.isNullOrEmpty()) login = true else confirmLogout=true })
+        }
+    }
+    if (confirmLogout) {
+        ConfirmAction("确认退出登录？", "退出后需要重新登录。\n本地阅读记录和下载将保留。",
+            "确认退出", { confirmLogout=false }, busy=saving) { replace("") }
     }
     if(login) {
-        BackHandler {login=false}
-        Login(api,{login=false},::replace)
+        Login(api,saving,{login=false},::replace)
     }
 }
 
 @Composable
-private fun Login(api: Api, close: ()->Unit, done: (String)->Unit) {
+private fun Login(api: Api, saving:Boolean, close: ()->Unit, done: (String)->Unit) {
     var web by remember { mutableStateOf(false) }
+    var challenge by remember { mutableStateOf(false) }
+    var activeView by remember { mutableStateOf<WebView?>(null) }
     var user by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     fun submit(cookie: String?) {
-        if (busy) return
+        if (busy || saving) return
         busy = true
         scope.launch {
             try {
                 val auth = if (cookie == null) api.call("signin","user" to user,"password" to password)
                     else api.call("web","session" to cookie)
                 val value = auth.getString("session")
-                if(cookie==null) api.call("validate","session" to value)
                 done(value)
-            } catch (e: Exception) { error = e.message.orEmpty() }
+            } catch (e: CancellationException) { throw e }
+            catch (e: ApiError) {
+                error=e.message.orEmpty()
+                if(cookie==null && e.code.startsWith("forum_")) password=""
+                if(cookie==null && e.code=="forum_challenge"){
+                    challenge=true
+                    error=""
+                    web=true
+                }
+            } catch (_: Exception) { error="登录未完成，请重试" }
             finally { busy = false }
         }
     }
-    DisposableEffect(Unit) { onDispose { CookieManager.getInstance().removeAllCookies(null) } }
+    val blocked=busy || saving
     if (!web) {
         JasmineModal(layout=ModalLayout(width=ModalSize.Fraction(.85f),maxWidth=null,contentPadding=PaddingValues(20.dp)),
-            onDismissRequest=close, dismissEnabled=!busy,scrollBody=true,contentSpacing=16.dp,
+            onDismissRequest=close, dismissEnabled=!blocked,scrollBody=true,contentSpacing=16.dp,
             header={Text("账号登录",style=MaterialTheme.typography.titleLarge)},
             footer={
                 Column(Modifier.fillMaxWidth(),horizontalAlignment=Alignment.CenterHorizontally){
-                    SettingsGlassButton("登录",busy,"正在登录",!busy && user.isNotBlank() && password.isNotEmpty(),Modifier.fillMaxWidth(),accented=true){submit(null)}
-                    TextButton({error="";web=true},enabled=!busy){ Text("网页登录") }
+                    SettingsGlassButton("登录",blocked,"正在登录",!blocked && user.isNotBlank() && password.isNotEmpty(),Modifier.fillMaxWidth(),accented=true){submit(null)}
+                    TextButton({error="";challenge=false;web=true},enabled=!blocked){ Text("网页登录") }
                 }
             }) {
                 Column(verticalArrangement=Arrangement.spacedBy(12.dp)){
@@ -229,11 +260,22 @@ private fun Login(api: Api, close: ()->Unit, done: (String)->Unit) {
             }
         return
     }
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding().padding(16.dp)) {
-        TextButton(close) { Text("取消") }
-        if (error.isNotEmpty()) Text(error,color=MaterialTheme.colorScheme.error)
-        if (busy) LinearProgressIndicator()
-        if (web) {
+    JasmineModal(
+        layout=ModalLayout(width=ModalSize.Fraction(.94f),height=ModalSize.Fraction(.86f),
+            maxWidth=null,maxHeight=null,contentPadding=PaddingValues(12.dp)),
+        dismissEnabled=!blocked,
+        onStartHide={activeView=null},
+        onDismissRequest={activeView=null;error="";web=false},
+        header={
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                Text(if(challenge)"安全验证与登录" else "网页登录",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                TextButton({activeView=null;error="";web=false},enabled=!blocked){Text("取消")}
+            }
+        }
+    ) {
+            if(challenge) Text("请在论坛页面完成验证并登录，成功后将自动返回。",style=MaterialTheme.typography.bodySmall)
+            if(error.isNotEmpty()) Text(error,color=MaterialTheme.colorScheme.error)
+            if(blocked) LinearProgressIndicator()
             AndroidView(factory = { ctx -> WebView(ctx).apply {
                 settings.javaScriptEnabled = true
                 settings.allowFileAccess = false
@@ -244,17 +286,24 @@ private fun Login(api: Api, close: ()->Unit, done: (String)->Unit) {
                         if(request.isForMainFrame) error="网页连接失败，请检查系统代理和网络"
                     }
                     override fun onPageFinished(view: WebView, url: String) {
-                        if (!url.startsWith("https://forums.e-hentai.org/")) return
+                        if (activeView!==view || !url.startsWith("https://forums.e-hentai.org/")) return
                         val cookie = CookieManager.getInstance().getCookie("https://forums.e-hentai.org/").orEmpty()
                         if (cookie.contains("ipb_pass_hash=") && cookie.contains("ipb_member_id=")) {
                             view.evaluateJavascript("""!!document.querySelector('a[href*="CODE=03"]')""") { logged ->
-                                if (logged=="true" && view.url==url && !busy) submit(cookie)
+                                if (logged=="true" && activeView===view && view.url==url && !busy) submit(cookie)
                             }
                         }
                     }
                 }
-                loadUrl("https://forums.e-hentai.org/index.php?act=Login&CODE=00")
-            } }, modifier=Modifier.fillMaxSize(), onRelease={it.destroy()})
-        }
+                val loginView=this
+                activeView=loginView
+                CookieManager.getInstance().removeAllCookies {
+                    if(activeView===loginView) loginView.loadUrl("https://forums.e-hentai.org/index.php?act=Login&CODE=00")
+                }
+            } }, modifier=Modifier.fillMaxSize(), onRelease={
+                activeView=null
+                it.destroy()
+                CookieManager.getInstance().removeAllCookies(null)
+            })
     }
 }

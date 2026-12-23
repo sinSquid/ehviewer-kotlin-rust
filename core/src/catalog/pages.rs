@@ -257,10 +257,11 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
         *POSITION.lock().unwrap() = Some((book, index));
         return Ok(json!({}));
     }
+    let distance=string(v,"distance").parse::<usize>().unwrap_or(1).max(1);
     let adjacent = if v["backward"] == "true" {
-        index.checked_sub(1)
+        index.checked_sub(distance)
     } else {
-        index.checked_add(1).filter(|i| *i < total)
+        index.checked_add(distance).filter(|i| *i < total)
     };
     if op == "preload" && (!current() || original || adjacent.is_none()) {
         return Ok(json!({}));

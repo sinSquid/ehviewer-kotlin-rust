@@ -96,14 +96,20 @@ import androidx.compose.material3.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.*
 
-internal data class CatalogItem(val id:Long,val title:String,val author:String,val url:String,val cover:String)
+internal data class CatalogItem(val id:Long,val title:String,val author:String,val url:String,val cover:String,
+    val category:String,val rating:String,val pages:String,val favorite:Boolean) {
+    val info get() = listOfNotNull(category.takeIf { it.isNotBlank() },rating.takeIf { it.isNotBlank() }?.let{"★ $it"},pages.takeIf { it.isNotBlank() }?.let{"$it 页"}).joinToString(" · ")
+}
 internal class CatalogState(val gridState: LazyGridState) {
     var items by mutableStateOf(emptyList<CatalogItem>())
     var failed by mutableStateOf(false)
     var loading by mutableStateOf(false)
     var hasMore by mutableStateOf(false)
     var load:()->Unit={}
-    fun fetch(fromScroll:Boolean=false) { if(!loading && (!fromScroll || hasMore && !failed)) load() }
+    var retryAt=0L
+    fun fetch(fromScroll:Boolean=false) {
+        if (!loading && (!fromScroll || hasMore && android.os.SystemClock.elapsedRealtime()>=retryAt)) load()
+    }
 }
 
 @Composable
@@ -156,10 +162,10 @@ internal fun CatalogScreen(state:CatalogState,gateway:Api,columns:Int,channel:St
             Row(Modifier.fillMaxWidth().height(40.dp).padding(horizontal=jasmineGutter-6.dp),verticalAlignment=Alignment.CenterVertically){
                 if(channel=="top") JasmineSelect(listOf("11" to "总榜","12" to "年榜","13" to "月榜","15" to "日榜"),rank,plain=true){change(channel,it)}
                 else if(query.isNotBlank()) Text(query,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
-                else TextButton(onColumns){Text("${columns} 列")}
+                else TextButton(onColumns){Text(if(columns==1)"列表" else "$columns 列")}
                 Spacer(Modifier.weight(1f))
                 if(query.isNotBlank()) ShelfIconButton(JasmineGlyph.Close,"清除当前搜索",onClick=reset)
-                IconButton(refresh){JasmineIcon(JasmineGlyph.Refresh,Modifier.size(20.dp))}
+                ShelfIconButton(JasmineGlyph.Refresh,"刷新",onClick=refresh)
             }
     }
         val colors = MaterialTheme.colorScheme
@@ -261,7 +267,7 @@ internal fun CatalogGrid(
     val discover = autoLoad && !weekly
     val listingAlpha = animateFloatAsState(if (empty) 0f else 1f, tween(150), label = "Catalog reveal")
     if (empty) {
-        if (!state.failed && (state.loading || (discover && state.hasMore))) {
+        if (!state.failed && state.loading) {
             CatalogGridSkeleton(columns, modifier, horizontalPadding, topPadding, bottomPadding)
             return
         }
@@ -310,6 +316,19 @@ internal fun CatalogGrid(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         items(state.items, key = CatalogItem::id, contentType = { "cover" }) { item ->
+            if(columns==1){
+                Row(Modifier.fillMaxWidth().clickable(role=Role.Button,enabled=canOpen){onOpen(item)},
+                    horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                    BookCover(item.cover,gateway,format=CoverFormat.Detail)
+                    Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(6.dp)){
+                        Text(item.title,maxLines=2,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.titleMedium)
+                        if(item.author.isNotBlank()) Text(item.author,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Text(item.info,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                        if(item.favorite) JasmineIcon(JasmineGlyph.StarFilled,Modifier.size(16.dp),LocalJasmineColors.current.status.starred)
+                    }
+                }
+                return@items
+            }
             Card(
                 modifier = Modifier.clickable(
                     interactionSource = null, indication = null, enabled = canOpen, role = Role.Button,
@@ -321,6 +340,7 @@ internal fun CatalogGrid(
             ) {
                 BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(0.79f)) {
                     BookCover(item.cover, gateway, Modifier.matchParentSize(), fadeIn = true, size=IntSize(constraints.maxWidth,constraints.maxHeight))
+                    if(item.favorite) JasmineIcon(JasmineGlyph.StarFilled, Modifier.align(Alignment.TopEnd).padding(4.dp).size(18.dp),LocalJasmineColors.current.status.starred)
                     if (openingAlbum == item.id && loadingHasWaited(150)) {
                         Box(Modifier.matchParentSize().background(FixedColors.black.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center) {
@@ -334,6 +354,7 @@ internal fun CatalogGrid(
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (item.author.isNotBlank()) Text(item.author, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if(item.info.isNotEmpty()) Text(item.info,style=MaterialTheme.typography.labelSmall,maxLines=1,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }

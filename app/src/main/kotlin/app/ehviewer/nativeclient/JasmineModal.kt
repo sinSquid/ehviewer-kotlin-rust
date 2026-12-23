@@ -212,7 +212,7 @@ internal fun JasmineModal(
     }
     if (!bodyVisible) return
 
-    val backdrop = LocalJasmineModalBackdrop.current
+    val backdrop = if(inWindow) null else LocalJasmineModalBackdrop.current
     val key = remember { Any() }
     DisposableEffect(backdrop, glass.blurRadius) {
         backdrop?.add(key, glass.blurRadius)

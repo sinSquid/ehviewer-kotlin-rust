@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
         gate=ui.getBoolean("locked",false)
         setLock(gate)
         setContent {
+            val unlockedState=key(incoming) { androidx.compose.runtime.saveable.rememberSaveableStateHolder() }
             if(gate){Surface(Modifier.fillMaxSize()){};return@setContent}
             var state by remember { mutableStateOf<String?>(null) }
             LaunchedEffect(Unit) {
@@ -89,7 +90,7 @@ class MainActivity : ComponentActivity() {
                 Box(Modifier.fillMaxSize()) {
                 when(state) {
                     null -> JasminePageLoading()
-                    "就绪" -> Surface { key(incoming){ Browser(intent.dataString) } }
+                    "就绪" -> Surface { key(incoming){ unlockedState.SaveableStateProvider("browser") { Browser(intent.dataString) } } }
                     else -> Text(state.orEmpty(),Modifier.safeDrawingPadding())
                 }
                 JasmineToastHost(notice)
