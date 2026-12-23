@@ -4,7 +4,6 @@ import android.util.Log
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
@@ -26,24 +25,11 @@ internal fun LazyListState.traceScroll(event: String) {
         "sizes=[$sizes] forward=$canScrollForward")
 }
 
-// Opening the menu is a tap. Only an actual drag should cancel pending progress restoration.
 @Composable
-internal fun Modifier.readerScrollInput(
-    list: LazyListState,
-    trace: Boolean,
-    cancelRestore: () -> Unit,
-): Modifier {
+internal fun Modifier.traceReaderScroll(list: LazyListState): Modifier {
     LaunchedEffect(list) {
-        list.interactionSource.interactions.collect {
-            if (it is DragInteraction.Start) cancelRestore()
-        }
+        snapshotFlow { list.layoutInfo }.collect { list.traceScroll("layout") }
     }
-    if (trace) {
-        LaunchedEffect(list) {
-            snapshotFlow { list.layoutInfo }.collect { list.traceScroll("layout") }
-        }
-    }
-    if (!trace) return this
     return pointerInput(list) {
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)

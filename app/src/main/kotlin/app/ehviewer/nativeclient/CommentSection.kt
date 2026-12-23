@@ -67,7 +67,6 @@ internal class CommentSection(detail: JSONObject) {
 }
 
 internal fun LazyListScope.commentItems(state: CommentSection, gallery: String, expand: () -> Unit) {
-    if (state.rows.isEmpty()) item { Text("暂无评论", color = MaterialTheme.colorScheme.onSurfaceVariant) }
     itemsIndexed(state.rows, key = { index, _ -> "$gallery/comment/$index" }) { _, comment ->
         CommentRow(comment)
     }

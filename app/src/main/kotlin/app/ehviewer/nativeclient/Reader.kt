@@ -9,6 +9,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.pager.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -28,9 +29,14 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.*
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import androidx.lifecycle.lifecycleScope
+import java.util.concurrent.atomic.AtomicLong
 import androidx.compose.ui.draw.clipToBounds
+
+// Assign before dispatching to IO so delayed native calls cannot supersede a newer viewport.
+private val nextFocus = AtomicLong()
 
 @Composable
 internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, close: () -> Unit) {
@@ -48,7 +54,6 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
     val vertical=mode==2
     val paged=display.layout==ReaderLayout.Gallery
     val strip=display.layout==ReaderLayout.ZoomScroll
-    val screens=if(offline)display.offlineScreens else display.onlineScreens
     val original = !offline && display.original
     var menu by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
@@ -70,17 +75,25 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
         if (display.immersive) controller.hide(bars) else controller.show(bars)
         onDispose { if (display.immersive) controller.show(bars) }
     }
-    var backward by remember {mutableStateOf(false)}
-    val quality = if(original) "original" else "normal"
-    suspend fun request(op:String,index:Int,retry:Boolean=false,distance:Int=1) = api.call(op,
-        "distance" to distance.toString(),
+    val quality = if (original) "original" else "normal"
+    val cap = activity.getSharedPreferences("ui", 0).getString("cap", "512").orEmpty()
+    val activeFocus = remember(api) { mutableLongStateOf(0L) }
+    suspend fun request(op: String, index: Int, retry: Boolean = false, target: Int = index, focus: Long = 0L) = api.call(op,
+        "focusId" to focus.toString(),
+        "distance" to kotlin.math.abs(target - index).toString(), "backward" to (target < index).toString(),
         "book" to gallery.str("url"), "index" to index.toString(), "count" to count.toString(),
-        "cap" to activity.getSharedPreferences("ui",0).getString("cap","512").orEmpty(),"offline" to offline.toString(),"backward" to backward.toString(),"quality" to quality, "previews" to batch, "retry" to if(retry) "yes" else "no")
+        "cap" to cap, "offline" to offline.toString(), "quality" to quality,
+        "previews" to batch, "retry" to if (retry) "yes" else "no")
     val warm=remember(quality){object:android.util.LruCache<Int,ReaderPage>(32*1024*1024){
         override fun sizeOf(key:Int,value:ReaderPage)=value.bitmap.allocationByteCount
     }}
     DisposableEffect(api) {
-        onDispose { activity.lifecycleScope.launch { runCatching { api.call("stop") } } }
+        onDispose {
+            val last = activeFocus.longValue
+            if (last != 0L) activity.lifecycleScope.launch {
+                runCatching { api.call("stop", "focusId" to last.toString()) }
+            }
+        }
     }
     Box(Modifier.fillMaxSize().background(display.backdrop.color)) {
         val width=androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
@@ -106,42 +119,80 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                 stripScale>1 && if(vertical) kotlin.math.abs(delta.x)>kotlin.math.abs(delta.y) else kotlin.math.abs(delta.y)>kotlin.math.abs(delta.x)
             }) else Modifier
             BackHandler(strip && stripScale>1f){stripScale=1f;panX=0f}
-            LaunchedEffect(page,quality,screens,stripScale) {
-                val anchor=page
-                try {
-                    request("focus", anchor)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: ApiError) {
-                    return@LaunchedEffect
+            var jumpBackward by remember { mutableStateOf<Boolean?>(null) }
+            val interactions = if (paged) pager.interactionSource else list.interactionSource
+            LaunchedEffect(interactions) {
+                interactions.interactions.collect {
+                    if (it is DragInteraction.Start) {
+                        jumpBackward = null
+                        restoring = false
+                    }
                 }
-                // Both success and failure allow preloading past the visible pages.
-                snapshotFlow { loaded[anchor] }.first { it != null }
-                delay(200)
-                val view=list.layoutInfo
-                val extent=(view.viewportEndOffset-view.viewportStartOffset).coerceAtLeast(1)
-                val edge=if(paged)null else if(backward)view.visibleItemsInfo.firstOrNull() else view.visibleItemsInfo.lastOrNull()
-                val beyond=if(edge==null)0 else if(backward) view.viewportStartOffset-edge.offset else edge.offset+edge.size-view.viewportEndOffset
-                var covered=beyond.coerceAtLeast(0).toFloat()/extent
-                var distance=kotlin.math.abs((edge?.index?:anchor)-anchor)
-                while(covered<screens && isActive && page==anchor){
-                    distance++
-                    val index=anchor+if(backward)-distance else distance
-                    if(index !in 0 until count)break
-                    try {
-                        val image=warm.get(index) ?: run {
-                            val response=request("preload",anchor,distance=distance)
-                            if(!response.has("path"))break
-                            val file=PageSource(activity.contentResolver,response.getString("path"))
-                            withContext(Dispatchers.IO){decode(file)}.also{warm.put(index,it)}
+            }
+            LaunchedEffect(page, quality, display.preloadCount) {
+                val anchor = page
+                snapshotFlow {
+                    if (paged) {
+                        val visible = pager.layoutInfo.visiblePagesInfo
+                        Triple(visible.firstOrNull()?.index ?: anchor, visible.lastOrNull()?.index ?: anchor,
+                            jumpBackward ?: pager.lastScrolledBackward)
+                    } else {
+                        val visible = list.layoutInfo.visibleItemsInfo
+                        Triple(visible.firstOrNull()?.index ?: anchor, visible.lastOrNull()?.index ?: anchor,
+                            jumpBackward ?: list.lastScrolledBackward)
+                    }
+                }.collectLatest { (first, last, backward) ->
+                    if (anchor !in first..last) return@collectLatest
+                    val focus = nextFocus.incrementAndGet()
+                    activeFocus.longValue = focus
+                    val order = try {
+                        api.call("focus", "focusId" to focus.toString(), "book" to gallery.str("url"), "quality" to quality,
+                            "index" to anchor.toString(), "count" to count.toString(),
+                            "first" to first.toString(), "last" to last.toString(),
+                            "backward" to backward.toString(), "preloadCount" to display.preloadCount.toString()
+                        ).optJSONArray("targets") ?: return@collectLatest
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: ApiError) {
+                        return@collectLatest
+                    }
+                    val targets = List(order.length()) { order.getInt(it) }
+                    warm.snapshot().keys.filter { it !in targets && it !in first..last }.forEach { warm.remove(it) }
+                    if (targets.isEmpty()) return@collectLatest
+                    // Visible requests have priority. Failure must not block either side.
+                    snapshotFlow { loaded[anchor] }.first { it != null }
+                    delay(200)
+                    // Keep the closest decoded pages in RAM. Farther pages still get a disk fetch.
+                    var remaining = warm.maxSize()
+                    for (index in targets) {
+                        ensureActive()
+                        if (page != anchor) break
+                        if (loaded[index] == true) continue
+                        val cached = warm.get(index)
+                        if (cached != null) {
+                            remaining -= cached.bitmap.allocationByteCount
+                            continue
                         }
-                        covered+=when{
-                            paged->1f
-                            vertical->(view.viewportSize.width-left-right).coerceAtLeast(1)*stripScale*image.height/image.width/extent
-                            else->view.viewportSize.height*stripScale*image.width/image.height/extent
+                        try {
+                            val response = request("preload", anchor, target = index, focus = focus)
+                            if (!response.has("path")) break
+                            if (remaining <= 0 || loaded[index] == true) continue
+                            val file = PageSource(activity.contentResolver, response.getString("path"))
+                            val image = withContext(Dispatchers.IO) { decodeWithinBudget(file, remaining) } ?: continue
+                            if (loaded[index] != true && image.bitmap.allocationByteCount <= remaining) {
+                                remaining -= image.bitmap.allocationByteCount
+                                warm.put(index, image)
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (e: ApiError) {
+                            if (e.code in setOf("limit", "denied", "login", "guest", "cancelled")) break
+                            // A missing or broken page should not prevent prefetch on the other side.
+                        } catch (_: Exception) {
+                            // Decode and storage errors are shown only when the page becomes visible.
+                            continue
                         }
-                    }catch(e:CancellationException){throw e}
-                    catch(_:Exception){break}
+                    }
                 }
             }
             var measuredSize by remember(quality) { mutableIntStateOf(0) }
@@ -174,7 +225,6 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
             LaunchedEffect(list, pager) {
                 snapshotFlow { if (paged) pager.currentPage else list.firstVisibleItemIndex }.collect {
                     if (it != page) {
-                        backward = it < page
                         page = it
                         if (!restoring) resumeFraction = 0f
                     }
@@ -183,6 +233,7 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
             fun jump(i: Int) {
                 if (i !in 0 until count) return
                 restoring = false
+                if (i != page) jumpBackward = i < page
                 scope.launch {
                     if (paged) pager.scrollToPage(i)
                     else {
@@ -217,9 +268,13 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                     }
                     LaunchedEffect(attempt,current) {
                         if(bitmap!=null || failure!=null) return@LaunchedEffect
-                        if(!current) delay(400)
                         try {
-                            if(attempt==0)warm.remove(index)?.let{bitmap=it;loaded[index]=true;return@LaunchedEffect}
+                            if (attempt == 0) warm.remove(index)?.let {
+                                bitmap = it
+                                loaded[index] = true
+                                return@LaunchedEffect
+                            }
+                            if (!current) delay(400)
                             val file = PageSource(activity.contentResolver,request("reader",index,attempt>0).getString("path"))
                             bitmap = withContext(Dispatchers.IO) { decode(file) }
                             loaded[index] = true
@@ -296,9 +351,8 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                     }
                 }
             }
-            val scrolling = if (paged) Modifier else stripGesture.readerScrollInput(list, BuildConfig.DEBUG && vertical) {
-                restoring = false
-            }
+            val scrolling = if (BuildConfig.DEBUG && vertical && !paged) stripGesture.traceReaderScroll(list)
+                else stripGesture
             when {
                 paged && vertical -> VerticalPager(state = pager) { render(it) }
                 paged -> HorizontalPager(state = pager, reverseLayout = mode == 1) { render(it) }
@@ -379,13 +433,23 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
     }
 }
 
-private fun decode(file:PageSource):ReaderPage {
+private fun decode(file: PageSource): ReaderPage = checkNotNull(decodeWithinBudget(file, null))
+
+private fun decodeWithinBudget(file: PageSource, budget: Int?): ReaderPage? {
     val o=BitmapFactory.Options().apply { inJustDecodeBounds=true }
     file.decode(o)
     val width=o.outWidth
     val height=o.outHeight
+    check(width > 0 && height > 0) { "无效图片尺寸" }
     o.inSampleSize = 1
-    while(maxOf(o.outHeight,o.outWidth)/o.inSampleSize>4096) o.inSampleSize*=2
+    while (maxOf(height, width) / o.inSampleSize > 4096) o.inSampleSize *= 2
+    if (budget != null) {
+        // A large page is already on disk. Skip bitmap allocation without charging the other side.
+        val sample = o.inSampleSize.toLong()
+        val w = (width + sample - 1) / sample
+        val h = (height + sample - 1) / sample
+        if (w * h * 4L > budget) return null
+    }
     o.inJustDecodeBounds=false
     return ReaderPage(file,file.decode(o) ?: error("解码失败"),width,height)
 }

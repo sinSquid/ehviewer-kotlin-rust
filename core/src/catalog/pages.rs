@@ -16,7 +16,31 @@ impl Drop for Foreground {
         READING.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
-static POSITION: Mutex<Option<(u64, usize)>> = Mutex::new(None);
+#[derive(Default)]
+struct ReaderFocus {
+    id: u64,
+    page: Option<(u64, usize)>,
+}
+
+impl ReaderFocus {
+    fn start(&mut self, id: u64, book: u64, index: usize) -> bool {
+        if id <= self.id {
+            return false;
+        }
+        self.id = id;
+        self.page = Some((book, index));
+        true
+    }
+
+    fn stop(&mut self, id: u64) {
+        if id >= self.id {
+            self.id = id;
+            self.page = None;
+        }
+    }
+}
+
+static POSITION: LazyLock<Mutex<ReaderFocus>> = LazyLock::new(Default::default);
 
 fn page_html(text: &str, original: bool) -> R<(String, Option<String>)> {
     if text.contains("temporarily banned")
@@ -146,6 +170,10 @@ fn download(base: &str, cookie: &str, page: &str, img: &str) -> R<Vec<u8>> {
                 .map_err(|_| "expired")?;
             continue;
         }
+        // A failed CDN URL does not say anything about access to the gallery site.
+        if r.status().as_u16() == 403 && !u.as_str().starts_with(base) {
+            return Err("image_server");
+        }
         if matches!(r.status().as_u16(), 404 | 410) {
             return Err("expired");
         }
@@ -198,6 +226,26 @@ fn locate(v: &V, g: &V, index: usize, base: &str) -> R<V> {
     Err("preview_missing")
 }
 
+// One budget for both sides of the visible interval. Prefer the direction of travel
+// at each distance, and continue on the other side when an edge runs out.
+fn preload_order(first: usize, last: usize, total: usize, backward: bool, count: usize) -> Vec<usize> {
+    let mut before = (0..first).rev();
+    let mut after = (last + 1)..total;
+    let mut targets = Vec::with_capacity(count);
+    while targets.len() < count {
+        let pair = if backward {
+            [before.next(), after.next()]
+        } else {
+            [after.next(), before.next()]
+        };
+        if pair == [None, None] {
+            break;
+        }
+        targets.extend(pair.into_iter().flatten().take(count - targets.len()));
+    }
+    targets
+}
+
 pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
     if op == "quota" {
         let r = checked(
@@ -218,8 +266,9 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
             _ => Err("parse"),
         };
     }
+    let focus_id = string(v, "focusId").parse::<u64>().unwrap_or(0);
     if op == "stop" {
-        *POSITION.lock().unwrap() = None;
+        POSITION.lock().unwrap().stop(focus_id);
         return Ok(json!({}));
     }
     let _reader = (op == "reader" && v["downloading"] != "yes").then(|| {
@@ -252,10 +301,30 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
         .join("reading")
         .join(format!("{book:x}"));
     let at = |i: usize| dir.join(i.to_string());
-    let current = || *POSITION.lock().unwrap() == Some((book, index));
+    let current = || {
+        let focus = POSITION.lock().unwrap();
+        focus.id == focus_id && focus.page == Some((book, index))
+    };
     if op == "focus" {
-        *POSITION.lock().unwrap() = Some((book, index));
-        return Ok(json!({}));
+        let first = string(v, "first").parse::<usize>().unwrap_or(index);
+        let last = string(v, "last").parse::<usize>().unwrap_or(index);
+        if first > index || last < index || last >= total {
+            return Err("invalid_page");
+        }
+        let count = string(v, "preloadCount")
+            .parse::<usize>()
+            .ok()
+            .filter(|n| matches!(n, 2 | 4 | 8 | 12 | 16))
+            .unwrap_or(2);
+        if !POSITION.lock().unwrap().start(focus_id, book, index) {
+            return Err("cancelled");
+        }
+        let targets = if original {
+            Vec::new()
+        } else {
+            preload_order(first, last, total, v["backward"] == "true", count)
+        };
+        return Ok(json!({"targets": targets}));
     }
     let distance=string(v,"distance").parse::<usize>().unwrap_or(1).max(1);
     let adjacent = if v["backward"] == "true" {
@@ -381,6 +450,29 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn focus_ignores_stale_stop_and_start() {
+        let mut focus = ReaderFocus::default();
+        assert!(focus.start(1, 11, 2));
+        assert!(focus.start(2, 11, 2));
+        focus.stop(1);
+        assert_eq!(focus.page, Some((11, 2)));
+        assert!(!focus.start(1, 12, 3));
+        focus.stop(3);
+        assert!(!focus.start(3, 11, 4));
+        assert_eq!(focus.page, None);
+    }
+
+    #[test]
+    fn preload_both_sides_of_visible_pages() {
+        assert_eq!(preload_order(4, 6, 12, false, 4), [7, 3, 8, 2]);
+        assert_eq!(preload_order(4, 6, 12, true, 4), [3, 7, 2, 8]);
+        assert_eq!(preload_order(0, 0, 10, true, 4), [1, 2, 3, 4]);
+        assert_eq!(preload_order(8, 9, 10, false, 4), [7, 6, 5, 4]);
+        assert_eq!(preload_order(1, 1, 4, false, 16), [2, 0, 3]);
+        assert!(preload_order(0, 0, 1, false, 2).is_empty());
+    }
+
     #[test]
     fn html() {
         assert_eq!(

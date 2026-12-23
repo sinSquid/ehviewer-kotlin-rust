@@ -6,9 +6,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
@@ -62,8 +67,7 @@ internal data class DisplaySettings(
     val original: Boolean = false,
     val immersive: Boolean = true,
     val doubleTap: Boolean = true,
-    val onlineScreens: Int = 1,
-    val offlineScreens: Int = 1,
+    val preloadCount: Int = 2,
     val fixedMargin: Boolean = false,
     val marginPercent: Int = 0,
     val marginDp: Int = 0,
@@ -74,10 +78,10 @@ internal data class DisplaySettings(
         .put("doubleTap", doubleTap)
         .put("fixedMargin", fixedMargin).put("marginPercent", marginPercent)
         .put("marginDp", marginDp).put("backdrop", backdrop.name)
-        .put("onlineScreens", onlineScreens).put("offlineScreens", offlineScreens).toString()
+        .put("preloadCount", preloadCount).toString()
 
     companion object {
-        val screenOptions = listOf(1, 3, 5, 8)
+        val preloadOptions = listOf(2, 4, 8, 12, 16)
         const val key = "display"
         fun decode(raw: String?): DisplaySettings = runCatching {
             fromJson(JSONObject(raw ?: "{}"))
@@ -91,8 +95,7 @@ internal data class DisplaySettings(
                 json.optString("startup").takeIf { it.isNotBlank() },
                 json.optBoolean("showPageNumber", true),
                 doubleTap = json.optBoolean("doubleTap", true),
-                onlineScreens = json.optInt("onlineScreens").takeIf { it in screenOptions } ?: 1,
-                offlineScreens = json.optInt("offlineScreens").takeIf { it in screenOptions } ?: 1,
+                preloadCount = json.optInt("preloadCount").takeIf { it in preloadOptions } ?: 2,
                 fixedMargin = json.optBoolean("fixedMargin", false),
                 marginPercent = json.optInt("marginPercent", 0).coerceIn(0, 10),
                 marginDp = json.optInt("marginDp", 0).coerceIn(0, 40) / 2 * 2,
@@ -163,13 +166,13 @@ internal fun DisplaySettingsDialog(prefs: SharedPreferences, close: () -> Unit) 
         if (option.startupImage != null) {
             TextButton(onClick = { change(option.copy(startupImage = null)) }) { Text("移除启动图") }
         }
+        Text("阅读与操作", style = MaterialTheme.typography.labelLarge)
         ReaderPreferences(option, offline = false, change = change)
     }
 }
 
 @Composable
 internal fun ReaderPreferences(option: DisplaySettings, offline: Boolean, change: (DisplaySettings) -> Unit) {
-    Text("阅读与操作", style = MaterialTheme.typography.labelLarge)
     PreferenceSelect("阅读模式", ReaderLayout.entries.map { it to it.label }, option.layout, true) {
         change(option.copy(layout = it))
     }
@@ -181,19 +184,19 @@ internal fun ReaderPreferences(option: DisplaySettings, offline: Boolean, change
     ReaderSwitch("显示阅读进度", option.showPageNumber, true) { change(option.copy(showPageNumber = it)) }
     ReaderSwitch("双击放大与还原", option.doubleTap, true) { change(option.copy(doubleTap = it)) }
     ReaderAppearance(option, true, change)
-    Text("图片预载", style = MaterialTheme.typography.labelLarge)
-    SettingsNumberSelect("在线预载距离", DisplaySettings.screenOptions, option.onlineScreens, true, "屏", false) {
-        change(option.copy(onlineScreens = it))
-    }
-    SettingsNumberSelect("本地预载距离", DisplaySettings.screenOptions, option.offlineScreens, true, "屏", false) {
-        change(option.copy(offlineScreens = it))
+    PreferenceSelect("图片预加载", DisplaySettings.preloadOptions.map { it to "$it 张" }, option.preloadCount, true,
+        spacing = JasmineSelectSpacing.Compact) {
+        change(option.copy(preloadCount = it))
     }
 }
 
 @Composable
-private fun <T> PreferenceSelect(title: String, options: List<Pair<T, String>>, value: T, enabled: Boolean, choose: (T) -> Unit) {
+private fun <T> PreferenceSelect(
+    title: String, options: List<Pair<T, String>>, value: T, enabled: Boolean,
+    spacing: JasmineSelectSpacing = JasmineSelectSpacing.Normal, choose: (T) -> Unit,
+) {
     var open by remember { mutableStateOf(false) }
-    JasmineSelect(options, value, enabled = enabled, expanded = open, onExpandedChange = { open = it },
+    JasmineSelect(options, value, enabled = enabled, spacing = spacing, expanded = open, onExpandedChange = { open = it },
         anchor = { current, canOpen, toggle ->
             val colors = MaterialTheme.colorScheme
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -209,29 +212,73 @@ private fun <T> PreferenceSelect(title: String, options: List<Pair<T, String>>, 
 }
 
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReaderAppearance(value: DisplaySettings, enabled: Boolean, change: (DisplaySettings) -> Unit) {
+private fun ReaderMargin(value: DisplaySettings, enabled: Boolean, change: (DisplaySettings) -> Unit) {
+    val colors = MaterialTheme.colorScheme
     val fixed = value.fixedMargin
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("两侧留白", Modifier.weight(1f))
-        SingleChoiceSegmentedButtonRow {
-            listOf("百分比", "固定值").forEachIndexed { index, label ->
-                SegmentedButton(selected = fixed == (index == 1), enabled = enabled,
-                    onClick = { change(value.copy(fixedMargin = index == 1)) },
-                    shape = SegmentedButtonDefaults.itemShape(index, 2), icon = {}) { Text(label) }
+    val amount = if (fixed) "${value.marginDp} dp" else "${value.marginPercent}%"
+    val maximum = if (fixed) 20 else 10
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compact = maxWidth < 280.dp || LocalDensity.current.fontScale > 1.2f
+        val gap = if (compact) 4.dp else 8.dp
+        // Reserve room for the track in the narrower settings dialog and at large font scales.
+        val titleWidth = if (compact) 36.dp else 68.dp
+        val amountWidth = if (compact) 28.dp else 48.dp
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(gap)) {
+            BasicText(if (compact) "留白" else "两侧留白", Modifier.width(titleWidth),
+                style = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface), maxLines = 1,
+                autoSize = TextAutoSize.StepBased(8.sp, 14.sp))
+            // Keep the 48 dp selection targets around a slimmer visible capsule.
+            Box(contentAlignment = Alignment.Center) {
+                Box(Modifier.width(96.dp).height(28.dp).background(colors.surfaceVariant, CircleShape))
+                Row(Modifier.selectableGroup()) {
+                    listOf(false, true).forEach { useDp ->
+                        val selected = fixed == useDp
+                        Box(Modifier.size(48.dp).clip(CircleShape)
+                            .selectable(selected, enabled = enabled, role = Role.RadioButton) {
+                                if (!selected) change(value.copy(fixedMargin = useDp))
+                            }.semantics { contentDescription = if (useDp) "固定值" else "百分比" },
+                            contentAlignment = Alignment.Center) {
+                            Box(Modifier.width(44.dp).height(24.dp)
+                                .background(if (selected) colors.primary else Color.Transparent, CircleShape),
+                                contentAlignment = Alignment.Center) {
+                                Text(if (useDp) "dp" else "%", style = MaterialTheme.typography.labelMedium,
+                                    color = if (selected) colors.onPrimary else colors.onSurfaceVariant, maxLines = 1)
+                            }
+                        }
+                    }
+                }
             }
+            Slider(
+                value = if (fixed) value.marginDp / 2f else value.marginPercent.toFloat(),
+                onValueChange = { change(if (fixed) value.copy(marginDp = it.roundToInt() * 2)
+                    else value.copy(marginPercent = it.roundToInt())) },
+                valueRange = 0f..maximum.toFloat(), steps = maximum - 1, enabled = enabled,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp).semantics {
+                    contentDescription = "两侧留白"
+                    stateDescription = "左右各 $amount"
+                },
+                thumb = { Box(Modifier.size(14.dp).background(colors.primary, CircleShape)) },
+                track = { slider ->
+                    Box(Modifier.fillMaxWidth().height(3.dp).background(colors.outlineVariant, CircleShape)) {
+                        Box(Modifier.fillMaxWidth(slider.value / maximum).fillMaxHeight()
+                            .background(colors.primary, CircleShape))
+                    }
+                },
+            )
+            val number = if (fixed) value.marginDp else value.marginPercent
+            BasicText(if (compact) number.toString() else amount, Modifier.width(amountWidth),
+                style = MaterialTheme.typography.labelMedium.copy(color = colors.onSurfaceVariant, textAlign = TextAlign.End),
+                maxLines = 1, autoSize = TextAutoSize.StepBased(8.sp, 12.sp))
         }
     }
-    val label = if (fixed) "左右各 ${value.marginDp} dp" else "左右各 ${value.marginPercent}%"
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Slider(value = if (fixed) value.marginDp / 2f else value.marginPercent.toFloat(),
-            onValueChange = { change(if (fixed) value.copy(marginDp = it.roundToInt() * 2)
-                else value.copy(marginPercent = it.roundToInt())) },
-            valueRange = 0f..(if (fixed) 20f else 10f), steps = if (fixed) 19 else 9,
-            enabled = enabled, modifier = Modifier.weight(1f).semantics { contentDescription = "两侧留白"; stateDescription = label })
-        Text(label, Modifier.width(96.dp), style = MaterialTheme.typography.labelMedium,
-            textAlign = androidx.compose.ui.text.style.TextAlign.End)
-    }
+}
+
+@Composable
+private fun ReaderAppearance(value: DisplaySettings, enabled: Boolean, change: (DisplaySettings) -> Unit) {
+    ReaderMargin(value, enabled, change)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("阅读背景", Modifier.weight(1f))
         ReaderBackground.entries.forEach { item ->
@@ -274,17 +321,4 @@ internal fun DisplaySettings.mode()=when(direction){
     ReaderDirection.Vertical->2
     ReaderDirection.RightToLeft->1
     ReaderDirection.LeftToRight->0
-}
-@Composable
-internal fun SettingsNumberSelect(label: String, options: List<Int>, selected: Int, enabled: Boolean,
-    unit: String, saving: Boolean, onSelect: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp, end = 6.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-        if (saving) JasmineLoadingDots("正在保存$label")
-        JasmineSelect(options.map { it to if (it == 0) "关闭" else "$it $unit" },
-            selected, plain = true, enabled = enabled && !saving, spacing = JasmineSelectSpacing.Compact) {
-            if (it != selected) onSelect(it)
-        }
-    }
 }
