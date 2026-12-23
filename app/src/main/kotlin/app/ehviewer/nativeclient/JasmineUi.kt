@@ -55,6 +55,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.clipToBounds
@@ -477,11 +478,11 @@ internal fun navigationBackdrop(height: Dp, surface: NavigationGlassBackdrop): M
     val content = rememberGraphicsLayer()
     val backdrop = surface.layer
     val background = MaterialTheme.colorScheme.background
-    return Modifier.onGloballyPositioned { surface.coordinates = it }.drawWithCache {
+    return Modifier.drawWithCache {
         val top = (size.height - height.toPx()).roundToInt().coerceAtLeast(0)
         // Include the content above the bar so the blur does not end at a hard edge.
         val sampleTop = (top - 48.dp.roundToPx()).coerceAtLeast(0)
-        surface.sampleTop = sampleTop
+        surface.samplePadding = top - sampleTop
         val sampleSize = IntSize(size.width.roundToInt(), size.height.roundToInt() - sampleTop)
         val radius = 24.dp.toPx()
         backdrop.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
@@ -496,9 +497,6 @@ internal fun navigationBackdrop(height: Dp, surface: NavigationGlassBackdrop): M
                 drawLayer(content)
                 backdrop.record(size = sampleSize) {
                     translate(top = -sampleTop.toFloat()) { drawLayer(content) }
-                }
-                clipRect(top = top.toFloat()) {
-                    translate(top = sampleTop.toFloat()) { drawLayer(backdrop) }
                 }
             }
         }
@@ -553,7 +551,13 @@ internal fun MainNavigation(
     Box(
         modifier.fillMaxWidth().onSizeChanged(onSizeChanged)
             .onGloballyPositioned { glassCoordinates = it }
-            .clipToBounds().background(glass),
+            .clipToBounds().drawWithContent {
+                if (canBlurBackdrop && backdrop.layer.size != IntSize.Zero) {
+                    // Only composite the sampled strip inside the navigation bar.
+                    translate(top = backdrop.offsetY) { drawLayer(backdrop.layer) }
+                }
+                drawContent()
+            }.background(glass),
     ) {
         Column(Modifier.padding(bottom = bottomInset)) {
             HorizontalDivider(color = dividerColor)
@@ -966,6 +970,8 @@ internal fun BookCover(
     format: CoverFormat = CoverFormat.Grid, size: IntSize = IntSize(300,420), returnedImage: Bitmap? = null, onImage: ((Bitmap?) -> Unit)? = null,
     placeholderColor: Color? = null, fadeInMillis: Int = 160, isScrolling: (() -> Boolean)? = null,
 ) {
+    var attempt by remember(albumId, gateway, size) { mutableStateOf(0) }
+    var failed by remember(albumId, gateway, size) { mutableStateOf(false) }
     val cached = remember(albumId, gateway, size) { returnedImage ?: gateway.cachedCover(albumId, size) }
     var image by remember(albumId, gateway, size) { mutableStateOf<Bitmap?>(cached) }
     var showPlaceholder by remember(albumId, gateway, size) { mutableStateOf(false) }
@@ -975,17 +981,18 @@ internal fun BookCover(
         onImage?.invoke(image)
         onDispose { onImage?.invoke(null) }
     }
-    LaunchedEffect(albumId, gateway, size, fadeIn) {
+    LaunchedEffect(albumId, gateway, size, fadeIn, attempt) {
         if (image != null) return@LaunchedEffect
         try {
             showPlaceholder = true
             val loaded = gateway.cover(albumId, size)
+            failed = loaded == null && albumId.isNotBlank()
             fading = loaded != null && fadeIn && isScrolling?.invoke() != true
             image = loaded
         } catch (canceled: CancellationException) {
             throw canceled
         } catch (_: Exception) {
-            showPlaceholder = true
+            failed = true
         }
         if (fading) {
             opacity.animateTo(1f, tween(fadeInMillis)) {
@@ -997,7 +1004,12 @@ internal fun BookCover(
     val shape = RoundedCornerShape(format.radius)
     val bounds = if (format == CoverFormat.Grid) modifier else modifier.size(format.width, format.height)
     Box(bounds.clip(shape).then(if (placeholderColor != null) Modifier.background(placeholderColor) else Modifier)) {
-        if (placeholderColor == null && ((showPlaceholder && image == null) || fading)) {
+        if (failed) {
+            Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center) {
+                JasmineRetryIcon("封面加载失败，点击重试") { failed = false; attempt++ }
+            }
+        } else if (placeholderColor == null && ((showPlaceholder && image == null) || fading)) {
             Image(
                 bitmap = LocalBookCoverPlaceholder.current.value,
                 contentDescription = null,

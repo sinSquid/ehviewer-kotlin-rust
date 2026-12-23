@@ -1,50 +1,68 @@
 package app.ehviewer.nativeclient
 
-import android.content.*
-import android.graphics.BitmapFactory
-import android.util.Base64
-import android.webkit.*
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.*
 import org.json.*
 
+private enum class DetailSection(val label: String) {
+    Comments("评论"), Authors("同作者"), Related("关联")
+}
+
 @Composable
-internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, remoteUpdated:()->Unit, back: ()->Unit, search: (String)->Unit) {
+internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, jumpFraction:Float, remoteUpdated:()->Unit, back: ()->Unit, search: (String)->Unit) {
     var url by rememberSaveable { mutableStateOf(initial) }
-    var data by remember { mutableStateOf<JSONObject?>(null) }
-    var error by remember { mutableStateOf("") }
+    var data by remember(url) { mutableStateOf<JSONObject?>(null) }
+    var failure by remember(url) { mutableStateOf<LoadFailure?>(null) }
     var retry by remember { mutableIntStateOf(0) }
+    var targetFraction by rememberSaveable { mutableFloatStateOf(jumpFraction) }
     var target by rememberSaveable { mutableStateOf<Int?>(jump) }
-    val grid = rememberLazyGridState()
+    var section by rememberSaveable(url) { mutableStateOf(DetailSection.Comments) }
+    val list = key(url) { rememberLazyListState() }
     val canonical = data?.getJSONObject("gallery")?.str("url") ?: initial
-    val scope=rememberCoroutineScope()
-    var record by remember {mutableStateOf<JSONObject?>(origin)}
-    var remote by remember {mutableStateOf<JSONObject?>(null)}
-    var download by remember {mutableStateOf(false)}
-    var sending by remember {mutableStateOf(false)}
+    val scope = key(url) { rememberCoroutineScope() }
+    var record by remember(url) { mutableStateOf(origin?.takeIf { url == initial }) }
+    var remote by remember(url) {mutableStateOf<JSONObject?>(null)}
+    var download by remember(url) {mutableStateOf(false)}
+    var sending by remember(url) {mutableStateOf(false)}
     val ctx=LocalContext.current
     val notice=LocalNotice.current
+    val signIn = LocalSignIn.current
     BackHandler { back() }
+    var updating by remember(url) { mutableStateOf(false) }
+    var revision by remember(url) { mutableIntStateOf(0) }
     fun update(op:String, g:JSONObject) {
+        val writing = op.isNotEmpty()
+        if (updating) return
+        if (writing) updating = true
+        val request = ++revision
         scope.launch {
             try {
                 val rows=api.records(op,g,0,"detail" to data.toString(),"tree" to ctx.getSharedPreferences("ui",0).getString("tree-"+api.storageScope,"").orEmpty(),"folder" to ctx.getSharedPreferences("ui",0).getString("folder","").orEmpty())
-                record=rows.find {it.str("url")==g.str("url")}
+                if (request == revision) record=rows.find {it.str("url")==g.str("url")}
                 if(op=="enqueue") {schedule(ctx,api.site); notice.show("已加入下载")}
-            } catch(_:Exception){notice.show("本地操作失败")}
+            } catch(e:CancellationException) { throw e }
+            catch(_:Exception) {
+                val reason = when(op) {
+                    "enqueue" -> "下载任务创建失败"
+                    "favorite" -> "收藏失败，请稍后重试"
+                    "unfavorite" -> "取消收藏失败"
+                    "reset" -> "重置进度失败"
+                    else -> "读取本地记录失败"
+                }
+                if (request == revision) notice.show(reason,ToastTone.Failure)
+            } finally {
+                if (writing) updating = false
+            }
         }
     }
     fun favorite(category:String="") {
@@ -56,7 +74,14 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, r
                 if(category.isNotBlank()) remoteUpdated()
                 if(category.isBlank() || remote!=null) remote=refreshed
             }
-            catch(e:Exception){notice.show(e.message.orEmpty())}
+            catch(e:CancellationException) { throw e }
+            catch(e:Exception) {
+                val issue = e.loadFailure("站点收藏操作失败")
+                if (issue.needsLogin) {
+                    remote = null
+                    notice.failure(issue.reason,"登录",signIn)
+                } else notice.show(issue.reason,ToastTone.Failure)
+            }
             finally{sending=false}
         }
     }
@@ -71,7 +96,7 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, r
         })
     }
     LaunchedEffect(url,retry) {
-        error=""
+        failure=null
         data=null
 
         try {
@@ -80,27 +105,24 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, r
                 else api.call("detail","url" to url)
         }
         catch(e: CancellationException) {throw e}
-        catch(e:Exception){error=e.message.orEmpty()}
+        catch(e:Exception){failure=e.loadFailure("详情加载失败")}
     }
+    val comments = remember(data) { data?.let(::CommentSection) }
     val current = data
     val start = target
     if (start != null && current != null) {
-        Reader(api, current, start, if(record?.optInt("page",-1)==start)record?.optDouble("fraction",0.0)?.toFloat()?:0f else 0f) { target = null }
+        Reader(api, current, start, targetFraction) { target = null }
         return
     }
     Column(Modifier.safeDrawingPadding().padding(horizontal=jasmineGutter)) {
-        Row {
-            BackIcon(back)
-            TextButton({
-                ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("画廊",canonical))
-            }){Text("复制链接")}
-            TextButton({
-                ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,canonical),null))
-            }){Text("分享")}
-        }
+        BackIcon(back)
         val d=data
         if (d==null) {
-            if(error.isEmpty()) JasminePageLoading() else TextButton({retry++}) {Text("$error · 重试")}
+            Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
+                val issue = failure
+                if (issue == null) JasmineLoadingDots("正在加载详情")
+                else PageFailure(issue, back) { failure = null; retry++ }
+            }
             return@Column
         }
         val g=d.getJSONObject("gallery")
@@ -110,51 +132,47 @@ internal fun Details(api: Api, initial: String, origin:JSONObject?, jump:Int?, r
             update("enqueue",g)
         }
         val previews=d.rows("previews")
-        val comments=d.labels("comments")
-        var section by rememberSaveable { mutableIntStateOf(0) }
-        val full=GridItemSpan(3)
-        LazyVerticalGrid(GridCells.Fixed(3),state=grid,horizontalArrangement=Arrangement.spacedBy(6.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
-            item(span={full}) {
+        val tags = remember(d) { groupTags(d.labels("tags")) }
+        val authors = tags["artist"].orEmpty()
+        val related = remember(d) {
+            d.rows("related").filter {
+                it.str("url").isNotBlank() && it.str("url") != canonical && it.str("gid") != g.str("gid")
+            }.distinctBy { it.str("url") }
+        }
+        val loadedComments = requireNotNull(comments)
+        LazyColumn(state=list, verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            item(key="header") {
                 Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
                     val saved=record?.str("page")?.toIntOrNull()
                     val favorite=record?.optBoolean("favorite")==true
-                    val authors=d.labels("tags").filter{it.startsWith("artist:")}
-                    AlbumOverview(g,api,authors,saved,favorite,previews.isNotEmpty(),{target=it},search,
+                    AlbumOverview(g,api,authors,saved,favorite,previews.isNotEmpty(), !updating, { index, resume ->
+                        targetFraction = if (resume) record?.optDouble("fraction", 0.0)?.toFloat() ?: 0f else 0f
+                        target = index
+                    },search,
                         {favorite()},{update(if(favorite)"unfavorite" else "favorite",g)},{download=true})
-                    Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        d.labels("tags").forEach{tag-> JasmineTab(tag,false,{search(tag)})}
-                    }
+                    if (saved != null) TextButton({ update("reset",g) }, enabled = !updating) { Text("重置进度") }
+                    if (tags.isNotEmpty()) GalleryTags(canonical, tags, search)
                     HorizontalDivider()
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceEvenly){
-                        listOf("预览","评论","同作者","关联").forEachIndexed {i,name->
-                            JasmineTab(name,section==i,{section=i})
+                        DetailSection.entries.forEach { tab ->
+                            JasmineTab(tab.label, section == tab, { section = tab })
                         }
-                    }
-                    when(section){
-                        1 -> {
-                            if(comments.isEmpty()) Text("暂无评论")
-                            comments.forEach{Text(it);HorizontalDivider()}
-                            if(!url.contains("hc=1")) TextButton({url=g.str("url")+"?hc=1"}){Text("展开全部评论")}
-                        }
-                        2 -> {
-                            authors.forEach{a->TextButton({search(a)}){Text(a)}}
-                            TextButton({search("uploader:"+g.str("uploader"))}){Text("同上传者")}
-                        }
-                        3 -> {
-                            d.rows("related").forEach{r->TextButton({url=r.str("url");section=0}){Text(r.str("label").ifEmpty{"关联画廊 "+r.str("gid")})}}
-                            TextButton({search(g.str("title").substringBefore("(").trim())}){Text("相似画廊")}
-                        }
-                    }
-                    if(section==0) Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        if(saved!=null) TextButton({update("reset",g)}){Text("重置进度")}
-                        d.labels("pages").distinct().forEachIndexed { i,p -> TextButton({url=p}) {Text("第 ${i+1} 组")} }
                     }
                 }
             }
-            if(section==0) items(previews) { p ->
-                Column(Modifier.clickable {target=p.getInt("index")}) {
-                    Cover(api,p.str("thumbnail"),Modifier.fillMaxWidth().aspectRatio(.75f),p.optJSONArray("crop"))
-                    Text("第 "+(p.getInt("index")+1)+" 页",color=LocalContentColor.current)
+            when (section) {
+                DetailSection.Comments -> commentItems(loadedComments, canonical) {
+                    scope.launch { loadedComments.expand(api, canonical, notice) }
+                }
+                DetailSection.Authors -> items(authors.size) { index ->
+                    val author = authors[index]
+                    TextButton({ search(author.raw) }) { Text(author.label) }
+                }
+                DetailSection.Related -> items(related.size) { index ->
+                    val link = related[index]
+                    TextButton({ url = link.str("url") }) {
+                        Text(link.str("label").ifBlank { "关联画廊 " + link.str("gid") })
+                    }
                 }
             }
         }

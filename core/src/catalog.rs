@@ -134,6 +134,35 @@ fn field(e: ElementRef, q: &str) -> Option<String> {
 fn link(e: ElementRef, q: &str) -> Option<String> {
     e.select(&sel(q)).next()?.attr("href").map(str::to_owned)
 }
+// Match metadata to its own comment, including comments without a score or author.
+fn comment_rows(root: ElementRef) -> Vec<V> {
+    let body = sel(".c6");
+    let mut comments = Vec::new();
+    for e in root.select(&body) {
+        let container = e.ancestors().filter_map(ElementRef::wrap)
+            .find(|parent| parent.value().classes().any(|c| c == "c1"));
+        let author = container.and_then(|c| field(c, ".c3 a"));
+        let posted = container.and_then(|c| field(c, ".c3")).map(|header| {
+            let raw = header.split(" by:").next().unwrap_or(&header).trim();
+            raw.strip_prefix("Posted on ").unwrap_or(raw).trim().to_owned()
+        });
+        let score = container.and_then(|c| field(c, "[id^=score], .c5 span"))
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let mut text = String::new();
+        for child in e.descendants() {
+            if let Some(t) = child.value().as_text() {
+                text.push_str(t);
+            } else if child.value().as_element().is_some_and(|el| el.name() == "br") {
+                text.push('\n');
+            }
+        }
+        comments.push(json!({
+            "author": author, "time": posted, "score": score, "content": text.trim()
+        }));
+    }
+    comments
+}
+
 fn parse(html: &str, base: &str, detail: Option<V>) -> R<V> {
     let doc = Html::parse_document(html);
     let root = doc.root_element();
@@ -211,13 +240,26 @@ fn parse(html: &str, base: &str, detail: Option<V>) -> R<V> {
                 Some(linked)
             })
             .collect();
-        let comments: Vec<_> = root.select(&sel(".c6")).map(txt).collect();
+        let comments = comment_rows(root);
+        // A link posted in a comment can point to another gallery's full thread.
+        let current_url = Url::parse(string(&g, "url")).ok();
+        let has_more_comments = current_url.is_some_and(|current| {
+            root.select(&sel("a[href*='hc=1']"))
+                .filter(|a| !a.ancestors().filter_map(ElementRef::wrap)
+                    .any(|parent| parent.value().classes().any(|c| c == "c6")))
+                .filter_map(|a| current.join(a.attr("href")?).ok())
+                .any(|url| {
+                    url.origin() == current.origin()
+                        && url.path().trim_end_matches('/') == current.path().trim_end_matches('/')
+                        && url.query_pairs().any(|(k, v)| k == "hc" && v == "1")
+                })
+        });
         let pages: Vec<_> = root
             .select(&sel(".ptt a"))
             .filter_map(|a| a.attr("href"))
             .collect();
         return Ok(
-            json!({"gallery":g,"previews":previews,"tags":tags,"comments":comments,"related":links,"pages":pages}),
+            json!({"gallery":g,"previews":previews,"tags":tags,"comments":comments,"has_more_comments":has_more_comments,"related":links,"pages":pages}),
         );
     }
     let mut items = vec![];

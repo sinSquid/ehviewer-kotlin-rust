@@ -33,20 +33,28 @@ internal fun Options(api:Api,switch:()->Unit,login:()->Unit) {
     var folder by remember{mutableStateOf(prefs.getString("folder","").orEmpty())}
     var proxy by remember{mutableStateOf(prefs.getString("proxy","").orEmpty())}
     var timeout by remember{mutableStateOf(prefs.getString("timeout","18").orEmpty())}
-    var locked by remember{mutableStateOf(prefs.getBoolean("locked",false))}
     var size by remember{mutableStateOf("…")}
     val scope=rememberCoroutineScope()
     fun notify(msg:String)=notice.show(msg)
-    fun work(block:suspend ()->Unit) {
-        scope.launch {try{ block() }catch(_:Exception){notify("操作失败，请检查配置或文件")}}
+    fun work(failure:String, block:suspend ()->Unit) {
+        scope.launch {
+            try { block() }
+            catch(e:CancellationException) { throw e }
+            catch(_:Exception) { notice.show(failure,ToastTone.Failure) }
+        }
     }
-    fun cache(limit:String){work { size=api.call("cache","cap" to limit).str("mb")+" MB" }}
-    LaunchedEffect(Unit){cache(cap)}
+    fun cache(limit:String) { work("缓存操作失败，请重试") { size=api.call("cache","cap" to limit).str("mb")+" MB" } }
+    LaunchedEffect(Unit) {
+        try { size=api.call("cache","cap" to cap).str("mb")+" MB" }
+        catch(e:CancellationException) { throw e }
+        catch(_:Exception) { size="暂不可用" }
+    }
     val reading=ctx.getSharedPreferences("reading",0)
     var tree by remember {mutableStateOf(prefs.getString("tree-"+api.storageScope,null))}
     var copying by remember {mutableStateOf(false)}
+    var directoryFailure by remember { mutableStateOf(false) }
     val folderPicker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()){uri->
-        if(uri!=null)work {
+        if(uri!=null)work("切换下载目录失败，请检查可用空间和目录权限") {
             copying=true
             try{
                 ctx.contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
@@ -54,37 +62,54 @@ internal fun Options(api:Api,switch:()->Unit,login:()->Unit) {
                 tree=uri.toString()
                 prefs.edit().putString("tree-"+api.storageScope,tree).apply()
                 notify("下载目录已切换")
-            }finally{copying=false}
+            }catch(_:SecurityException) { directoryFailure = true }
+            finally{copying=false}
         }
+    }
+    LaunchedEffect(tree) {
+        val uri = tree ?: return@LaunchedEffect
+        directoryFailure = ctx.contentResolver.persistedUriPermissions.none {
+            it.uri.toString() == uri && it.isReadPermission && it.isWritePermission
+        }
+    }
+    if (directoryFailure) ConfirmAction("下载目录授权失效", "请重新选择原下载目录并授予读写权限。",
+        "重新授权", { directoryFailure = false }, destructive = false) {
+        directoryFailure = false
+        folderPicker.launch(tree?.let(android.net.Uri::parse))
     }
     val display=LocalDisplay.current
     var appearance by remember {mutableStateOf(false)}
-    if(appearance) DisplaySettingsDialog(display.value,false,{appearance=false}){ saveDisplay(reading,display,it) }
+    if(appearance) DisplaySettingsDialog(reading) { appearance = false }
     val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) {uri->
-        if(uri!=null)work {
-            val data=api.call("library","action" to "export").put("folder",folder).put("cap",cap).put("timeout",timeout).put("site",api.site).put("reading",JSONObject(reading.all))
+        if(uri!=null)work("导出失败，请检查文件权限和可用空间") {
+            val data=api.call("library","action" to "export").put("folder",folder).put("cap",cap).put("timeout",timeout).put("site",api.site).put("reading",display.value.readingBackup())
             withContext(Dispatchers.IO){ctx.contentResolver.openOutputStream(uri)!!.bufferedWriter().use{it.write(data.toString())}}
             notify("已导出")
         }
     }
     val restore=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
-        if(uri!=null)work {
+        if(uri!=null)work("导入失败，请检查备份文件和当前站点") {
             val data=withContext(Dispatchers.IO){ctx.contentResolver.openInputStream(uri)!!.bufferedReader().use{JSONObject(it.readText())}}
             require(data.str("site")==api.site)
             require(!data.has("reading") || data.optJSONObject("reading")!=null)
             require(data.optInt("cap",512) in 32..8192 && data.optInt("timeout",18) in 5..90)
             val reader=data.optJSONObject("reading")
-            val editor=reading.edit()
-            if(reader!=null){
-                listOf("original","awake","volume","immersive").filter{reader.has(it)}.forEach{editor.putBoolean(it,reader.getBoolean(it))}
-                require(reader.optInt("mode",0) in 0..2 && reader.optInt("orientation",-1) in -1..1 && reader.optDouble("brightness",-1.0) in -1.0..1.0)
-                editor.putInt("mode",reader.optInt("mode",0).coerceIn(0,2))
-                editor.putInt("orientation",reader.optInt("orientation",-1).coerceIn(-1,1))
-                editor.putFloat("brightness",reader.optDouble("brightness",-1.0).toFloat().coerceIn(-1f,1f))
+            val restored = reader?.let {
+                // Validate active preferences before importing any library data.
+                if (it.has("mode")) require(it.getInt("mode") in 0..2)
+                if (it.has("original")) it.getBoolean("original")
+                if (it.has("immersive")) it.getBoolean("immersive")
+                val current = display.value
+                val appearance = if (it.has("appearance")) {
+                    DisplaySettings.fromJson(JSONObject(it.getString("appearance")))
+                } else current
+                appearance.copy(original = current.original, immersive = current.immersive).withReadingFields(it)
             }
             api.call("library","action" to "import","entry" to data.toString())
-            editor.apply()
-            if(reader?.has("appearance")==true)saveDisplay(reading,display,DisplaySettings.decode(reader.getString("appearance")))
+            if (restored != null) {
+                display.value = restored
+                restored.persist(reading)
+            }
             cap=data.optInt("cap",512).coerceIn(32,8192).toString()
             folder=data.str("folder").filter{it.isLetterOrDigit()}.take(48)
             timeout=data.optInt("timeout",18).coerceIn(5,90).toString()
@@ -98,9 +123,8 @@ internal fun Options(api:Api,switch:()->Unit,login:()->Unit) {
         SettingsGroup("账号"){
             SettingsRow("当前站点",api.site.uppercase(),JasmineGlyph.Network,true,onClick=switch)
             SettingsRow(if(api.session.isBlank())"登录" else "退出登录","",JasmineGlyph.Account,true,onClick=login)
-            SettingsRow("应用锁与后台遮挡",if(locked)"已开启" else "已关闭",JasmineGlyph.Lock,true){
-                if(!ctx.getSystemService(android.app.KeyguardManager::class.java).isDeviceSecure) notify("请先设置系统锁屏")
-                else {locked=!locked;ctx.setLock(locked)}
+            SettingsRow("后台遮挡",if(ctx.backgroundShield)"已开启" else "已关闭",JasmineGlyph.Lock,true){
+                ctx.updateBackgroundShield(!ctx.backgroundShield)
             }
         }
         SettingsGroup("阅读与外观"){
@@ -118,7 +142,7 @@ internal fun Options(api:Api,switch:()->Unit,login:()->Unit) {
             var updating by remember{mutableStateOf(false)}
             SettingsRow("更新中文标签","EhTagTranslation · CC BY-NC-SA 3.0",JasmineGlyph.Refresh,!updating,if(updating)"更新中" else null){
                 updating=true
-                work {try{
+                work("标签更新失败，请稍后重试") {try{
                     val r=api.call("dictionary")
                     notify("已更新 "+r.str("count")+" 条标签")
                 }finally{updating=false}}
@@ -130,17 +154,38 @@ internal fun Options(api:Api,switch:()->Unit,login:()->Unit) {
     if(edit.isNotEmpty()){
         var first by remember {mutableStateOf(when(edit){"下载子目录"->folder;"缓存上限"->cap;else->proxy})}
         var seconds by remember{mutableStateOf(timeout)}
-        ActionDialog({edit=""},title=edit,text={Column{
-            OutlinedTextField(first,{first=it},singleLine=true,label={Text(when(edit){"下载子目录"->"目录名称";"缓存上限"->"MB";else->"代理地址"})})
-            if(edit=="代理与超时") OutlinedTextField(seconds,{seconds=it},label={Text("超时秒数")})
-        }},confirmButton={TextButton({work{
-            when(edit){
-                "下载子目录"->{require(first.all{it.isLetterOrDigit()} && first.length<=48);folder=first}
-                "缓存上限"->{require(first.toInt() in 32..8192);cap=first;cache(cap)}
-                else->{require(seconds.toInt() in 5..90);api.call("network","proxy" to first,"timeout" to seconds);proxy=first;timeout=seconds}
+        var saving by remember { mutableStateOf(false) }
+        var saveError by remember { mutableStateOf<String?>(null) }
+        val fieldError = when(edit) {
+            "下载子目录" -> if (first.length > 48 || !first.all { it.isLetterOrDigit() }) "目录名称只能包含字母和数字，最多 48 个字符" else null
+            "缓存上限" -> if (first.toIntOrNull() !in 32..8192) "缓存上限应为 32 到 8192 MB" else null
+            else -> null
+        }
+        val timeoutError = edit=="代理与超时" && seconds.toIntOrNull() !in 5..90
+        ActionDialog({edit=""},title=edit,dismissEnabled=!saving,text={Column{
+            OutlinedTextField(first,{first=it;saveError=null},enabled=!saving,isError=fieldError!=null,singleLine=true,
+                label={Text(when(edit){"下载子目录"->"目录名称";"缓存上限"->"MB";else->"代理地址"})})
+            fieldError?.let { Text(it,color=MaterialTheme.colorScheme.error) }
+            if(edit=="代理与超时") {
+                OutlinedTextField(seconds,{seconds=it;saveError=null},enabled=!saving,isError=timeoutError,label={Text("超时秒数")})
+                if (timeoutError) Text("超时应为 5 到 90 秒",color=MaterialTheme.colorScheme.error)
             }
-            prefs.edit().putString("folder",folder).putString("cap",cap).putString("proxy",proxy).putString("timeout",timeout).apply()
-            edit=""
-        }}){Text("保存")}},dismissButton={TextButton({first=if(edit=="缓存上限")"512" else "";seconds="18"}){Text("默认")}})
+            saveError?.let { Text(it,color=MaterialTheme.colorScheme.error) }
+        }},confirmButton={TextButton(enabled=!saving && fieldError==null && !timeoutError,onClick={
+            saving = true
+            scope.launch {
+                try {
+                    when(edit){
+                        "下载子目录" -> folder=first
+                        "缓存上限" -> { size=api.call("cache","cap" to first).str("mb")+" MB";cap=first }
+                        else -> { api.call("network","proxy" to first,"timeout" to seconds);proxy=first;timeout=seconds }
+                    }
+                    prefs.edit().putString("folder",folder).putString("cap",cap).putString("proxy",proxy).putString("timeout",timeout).apply()
+                    edit=""
+                } catch(e:CancellationException) { throw e }
+                catch(_:Exception) { saveError = if(edit=="代理与超时") "网络设置保存失败，请检查代理地址" else "设置保存失败，请重试" }
+                finally { saving=false }
+            }
+        }){Text("保存")}},dismissButton={TextButton(enabled=!saving,onClick={first=if(edit=="缓存上限")"512" else "";seconds="18";saveError=null}){Text("默认")}})
     }
 }

@@ -44,13 +44,24 @@ import kotlinx.coroutines.delay
 internal enum class ToastTone { Info, Success, Failure }
 
 internal class JasmineToastState {
-    internal class Message(val text: String, val tone: ToastTone, val undo: (() -> Unit)?)
+    internal class Message(val text: String, val tone: ToastTone, val label: String?, var action: (() -> Unit)?)
 
     internal var message by mutableStateOf<Message?>(null)
         private set
+    var navigationHeight by mutableStateOf(0)
 
     fun show(text: String, tone: ToastTone = ToastTone.Info, undo: (() -> Unit)? = null) {
-        message = Message(text, tone, undo)
+        if (text.isBlank() || (tone == ToastTone.Failure && text == message?.text && message?.action == null)) return
+        message = Message(text, tone, if (undo == null) null else "撤销", undo)
+    }
+
+    fun failure(text: String, label: String, action: () -> Unit) {
+        val active = message
+        if (active?.tone == ToastTone.Failure && active.text == text && active.label == label) {
+            active.action = action
+            return
+        }
+        message = Message(text, ToastTone.Failure, label, action)
     }
 
     internal fun dismiss(item: Message) {
@@ -76,14 +87,14 @@ internal fun JasmineToastHost(state: JasmineToastState, abovePanel: Boolean = fa
     val entrance = remember(message) { Animatable(0f) }
     LaunchedEffect(message) {
         entrance.animateTo(1f, tween(140))
-        delay(if (message.undo != null) 6000 else if (message.tone == ToastTone.Failure) 3000 else 2000)
+        delay(if (message.tone != ToastTone.Failure && message.action != null) 6000 else if (message.tone == ToastTone.Failure) 3000 else 2000)
         state.dismiss(message)
     }
 
     val density = LocalDensity.current
     val margin = with(density) { 12.dp.roundToPx() }
     val topInset = WindowInsets.safeDrawing.getTop(density)
-    val bottomInset = maxOf(WindowInsets.safeDrawing.getBottom(density), WindowInsets.ime.getBottom(density))
+    val bottomInset = maxOf(state.navigationHeight, WindowInsets.safeDrawing.getBottom(density), WindowInsets.ime.getBottom(density))
     val position = remember(abovePanel, margin, topInset, bottomInset) {
         object : PopupPositionProvider {
             override fun calculatePosition(
@@ -91,7 +102,9 @@ internal fun JasmineToastHost(state: JasmineToastState, abovePanel: Boolean = fa
                 layoutDirection: LayoutDirection, popupContentSize: IntSize,
             ): IntOffset {
                 val bottom = windowSize.height - bottomInset - margin
-                val target = if (abovePanel) minOf(anchorBounds.top - margin, bottom) else bottom
+                val above = anchorBounds.top - margin
+                val target = if (abovePanel && above - popupContentSize.height >= topInset + margin)
+                    minOf(above, bottom) else bottom
                 return IntOffset(
                     (windowSize.width - popupContentSize.width) / 2,
                     (target - popupContentSize.height).coerceAtLeast(topInset + margin),
@@ -99,6 +112,7 @@ internal fun JasmineToastHost(state: JasmineToastState, abovePanel: Boolean = fa
             }
         }
     }
+    if (LocalBackgroundShield.current) return
     Popup(
         popupPositionProvider = position,
         properties = PopupProperties(focusable = false, dismissOnBackPress = false, dismissOnClickOutside = false),
@@ -122,10 +136,10 @@ internal fun JasmineToastHost(state: JasmineToastState, abovePanel: Boolean = fa
             ) {
                 JasmineIcon(glyph, Modifier.size(18.dp), color = accent)
                 Text(message.text, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                message.undo?.let { undo ->
+                message.label?.let { label ->
                     androidx.compose.material3.TextButton(onClick = {
-                        if (state.message === message) { state.dismiss(message); undo() }
-                    }) { Text("撤销") }
+                        if (state.message === message) { state.dismiss(message); message.action?.invoke() }
+                    }) { Text(label) }
                 }
             }
         }

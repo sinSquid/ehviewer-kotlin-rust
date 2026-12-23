@@ -99,7 +99,7 @@ internal fun <T> JasmineSelect(
             }
         }
         DropdownMenu(
-            expanded = canOpen && (expanded ?: localExpanded),
+            expanded = !LocalBackgroundShield.current && canOpen && (expanded ?: localExpanded),
             onDismissRequest = { setExpanded(false) },
             // The Material menu owns scrolling, including when the keyboard reduces the viewport.
             modifier = Modifier.width(width).heightIn(max = selectMenuHeight).background(fill, shape).selectableGroup(),

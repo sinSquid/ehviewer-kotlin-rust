@@ -131,7 +131,11 @@ internal fun Browser(link: String?) {
             Api("ex",value,db).call("check_ex")
             return true
         } catch(e:ApiError) {
-            message("EX 暂不可用，已保留 EH · ${e.message}")
+            if (e.code == "guest" || e.code == "login") notice.failure(e.message.orEmpty(), "登录") { login = true }
+            else {
+                val reason = if (e.code == "denied") "未能确认 EX 访问权限" else e.message
+                notice.show("EX 暂不可用，已保留 EH · $reason", ToastTone.Failure)
+            }
             return false
         }
     }
@@ -148,7 +152,7 @@ internal fun Browser(link: String?) {
                 if(e.code=="login") {
                     stored=""
                     withContext(Dispatchers.IO) { vault.replaceAccount(null) }
-                    message("EH 登录已过期")
+                    notice.failure("EH 登录已过期", "登录") { login = true }
                 } else message("暂时无法校验 EH，已保留本地会话")
             }
         }
@@ -165,6 +169,7 @@ internal fun Browser(link: String?) {
     }
     if (session == null) { JasminePageLoading(); return }
     val api = remember(session,site) { Api(site,session!!,db,context.contentResolver) }
+    var sessionVersion by rememberSaveable { mutableIntStateOf(0) }
     var confirmLogout by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     fun replace(value: String) {
@@ -174,17 +179,20 @@ internal fun Browser(link: String?) {
             try {
                 withContext(Dispatchers.IO) { vault.replaceAccount(value.ifEmpty { null }) }
                 CookieManager.getInstance().removeAllCookies(null)
+                sessionVersion++
                 session = value
                 external = null
                 login = false
                 confirmLogout=false
                 if (value.isEmpty()) switch("eh") else message("登录成功")
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { message("会话保存失败") }
+            catch (_: Exception) { notice.show("会话保存失败",ToastTone.Failure) }
             finally { saving=false }
         }
     }
-    key(api.storageScope) {
+    val signIn = remember { { login = true } }
+    CompositionLocalProvider(LocalSignIn provides signIn) {
+    key(api.storageScope, sessionVersion) {
         var checking by remember { mutableStateOf(false) }
         val blur = if (canBlurBackdrop) LocalJasmineModalBackdrop.current?.radius else null
         Box(if (blur != null && blur > 0.dp) Modifier.blur(blur) else Modifier) {
@@ -200,6 +208,7 @@ internal fun Browser(link: String?) {
                 { if (session.isNullOrEmpty()) login = true else confirmLogout=true })
         }
     }
+    }
     if (confirmLogout) {
         ConfirmAction("确认退出登录？", "退出后需要重新登录。\n本地阅读记录和下载将保留。",
             "确认退出", { confirmLogout=false }, busy=saving) { replace("") }
@@ -213,6 +222,7 @@ internal fun Browser(link: String?) {
 private fun Login(api: Api, saving:Boolean, close: ()->Unit, done: (String)->Unit) {
     var web by remember { mutableStateOf(false) }
     var challenge by remember { mutableStateOf(false) }
+    var webFailed by remember { mutableStateOf(false) }
     var activeView by remember { mutableStateOf<WebView?>(null) }
     var user by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -233,6 +243,7 @@ private fun Login(api: Api, saving:Boolean, close: ()->Unit, done: (String)->Uni
                 error=e.message.orEmpty()
                 if(cookie==null && e.code.startsWith("forum_")) password=""
                 if(cookie==null && e.code=="forum_challenge"){
+                    webFailed=false
                     challenge=true
                     error=""
                     web=true
@@ -249,7 +260,7 @@ private fun Login(api: Api, saving:Boolean, close: ()->Unit, done: (String)->Uni
             footer={
                 Column(Modifier.fillMaxWidth(),horizontalAlignment=Alignment.CenterHorizontally){
                     SettingsGlassButton("登录",blocked,"正在登录",!blocked && user.isNotBlank() && password.isNotEmpty(),Modifier.fillMaxWidth(),accented=true){submit(null)}
-                    TextButton({error="";challenge=false;web=true},enabled=!blocked){ Text("网页登录") }
+                    TextButton({error="";webFailed=false;challenge=false;web=true},enabled=!blocked){ Text("网页登录") }
                 }
             }) {
                 Column(verticalArrangement=Arrangement.spacedBy(12.dp)){
@@ -274,8 +285,8 @@ private fun Login(api: Api, saving:Boolean, close: ()->Unit, done: (String)->Uni
         }
     ) {
             if(challenge) Text("请在论坛页面完成验证并登录，成功后将自动返回。",style=MaterialTheme.typography.bodySmall)
-            if(error.isNotEmpty()) Text(error,color=MaterialTheme.colorScheme.error)
             if(blocked) LinearProgressIndicator()
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             AndroidView(factory = { ctx -> WebView(ctx).apply {
                 settings.javaScriptEnabled = true
                 settings.allowFileAccess = false
@@ -283,10 +294,19 @@ private fun Login(api: Api, saving:Boolean, close: ()->Unit, done: (String)->Uni
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
                         request.url.scheme != "https" || request.url.host !in setOf("forums.e-hentai.org","e-hentai.org")
                     override fun onReceivedError(view:WebView,request:WebResourceRequest,failure:WebResourceError) {
-                        if(request.isForMainFrame) error="网页连接失败，请检查系统代理和网络"
+                        if(request.isForMainFrame && activeView === view) {
+                            webFailed = true
+                            error = "网页连接失败，请检查网络"
+                        }
+                    }
+                    override fun onReceivedHttpError(view: WebView,request: WebResourceRequest,response: WebResourceResponse) {
+                        if (request.isForMainFrame && activeView === view && response.statusCode >= 500) {
+                            webFailed = true
+                            error = "登录服务暂不可用"
+                        }
                     }
                     override fun onPageFinished(view: WebView, url: String) {
-                        if (activeView!==view || !url.startsWith("https://forums.e-hentai.org/")) return
+                        if (webFailed || activeView!==view || !url.startsWith("https://forums.e-hentai.org/")) return
                         val cookie = CookieManager.getInstance().getCookie("https://forums.e-hentai.org/").orEmpty()
                         if (cookie.contains("ipb_pass_hash=") && cookie.contains("ipb_member_id=")) {
                             view.evaluateJavascript("""!!document.querySelector('a[href*="CODE=03"]')""") { logged ->
@@ -305,5 +325,17 @@ private fun Login(api: Api, saving:Boolean, close: ()->Unit, done: (String)->Uni
                 it.destroy()
                 CookieManager.getInstance().removeAllCookies(null)
             })
+            if (webFailed) Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface),contentAlignment=Alignment.Center) {
+                JasmineErrorState(error) {
+                    error = ""
+                    webFailed = false
+                    activeView?.reload()
+                }
+            } else if (error.isNotEmpty()) {
+                Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),color=MaterialTheme.colorScheme.surface) {
+                    Text(error,Modifier.padding(12.dp),color=MaterialTheme.colorScheme.error)
+                }
+            }
+            }
     }
 }

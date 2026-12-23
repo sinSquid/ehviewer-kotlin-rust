@@ -102,19 +102,20 @@ internal data class CatalogItem(val id:Long,val title:String,val author:String,v
 }
 internal class CatalogState(val gridState: LazyGridState) {
     var items by mutableStateOf(emptyList<CatalogItem>())
-    var failed by mutableStateOf(false)
+    var failure by mutableStateOf<LoadFailure?>(null)
+    val failed get() = failure != null
+    var onBack: () -> Unit = {}
     var loading by mutableStateOf(false)
     var hasMore by mutableStateOf(false)
     var load:()->Unit={}
-    var retryAt=0L
     fun fetch(fromScroll:Boolean=false) {
-        if (!loading && (!fromScroll || hasMore && android.os.SystemClock.elapsedRealtime()>=retryAt)) load()
+        if (!loading && (!fromScroll || hasMore && !failed)) load()
     }
 }
 
 @Composable
 internal fun CatalogScreen(state:CatalogState,gateway:Api,columns:Int,channel:String,rank:String,
-    query:String,change:(String,String)->Unit,onSearch:()->Unit,onColumns:()->Unit,
+    query:String,change:(String,String)->Unit,onSearch:()->Unit,
     reset:()->Unit, refresh:()->Unit, onOpen:(CatalogItem)->Unit) {
     val layout=Modifier
     val statusBarInset=0.dp
@@ -156,16 +157,19 @@ internal fun CatalogScreen(state:CatalogState,gateway:Api,columns:Int,channel:St
                         }
                     }
                 }
+                ShelfIconButton(JasmineGlyph.Refresh,"刷新",onClick=refresh)
                 DiscoverSearchButton(onSearch)
             }
-            HorizontalDivider(Modifier.padding(horizontal=jasmineGutter),color=MaterialTheme.colorScheme.outlineVariant)
-            Row(Modifier.fillMaxWidth().height(40.dp).padding(horizontal=jasmineGutter-6.dp),verticalAlignment=Alignment.CenterVertically){
-                if(channel=="top") JasmineSelect(listOf("11" to "总榜","12" to "年榜","13" to "月榜","15" to "日榜"),rank,plain=true){change(channel,it)}
-                else if(query.isNotBlank()) Text(query,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
-                else TextButton(onColumns){Text(if(columns==1)"列表" else "$columns 列")}
-                Spacer(Modifier.weight(1f))
-                if(query.isNotBlank()) ShelfIconButton(JasmineGlyph.Close,"清除当前搜索",onClick=reset)
-                ShelfIconButton(JasmineGlyph.Refresh,"刷新",onClick=refresh)
+            if (channel == "top" || query.isNotBlank()) {
+                HorizontalDivider(Modifier.padding(horizontal=jasmineGutter),color=MaterialTheme.colorScheme.outlineVariant)
+                Row(Modifier.fillMaxWidth().heightIn(min=40.dp).padding(horizontal=jasmineGutter),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    if(channel=="top") JasmineSelect(listOf("11" to "总榜","12" to "年榜","13" to "月榜","15" to "日榜"),rank,plain=true){change(channel,it)}
+                    if(query.isNotBlank()) {
+                        Text(query,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
+                        ShelfIconButton(JasmineGlyph.Close,"清除当前搜索",onClick=reset)
+                    }
+                }
             }
     }
         val colors = MaterialTheme.colorScheme
@@ -273,7 +277,7 @@ internal fun CatalogGrid(
         }
         Box(modifier.fillMaxWidth().fillMaxHeight().padding(top = topPadding, bottom = bottomPadding), contentAlignment = Alignment.Center) {
             if (discover && state.failed) {
-                JasmineRetryIcon("列表加载失败，点击重试") { state.fetch() }
+                state.failure?.let { PageFailure(it, state.onBack) { state.fetch() } }
             } else {
                 CatalogLoadStatus(state, onReauthenticate)
             }
@@ -296,7 +300,7 @@ internal fun CatalogGrid(
                 scrolledForward = false
                 if (shouldCheck && state.items.isNotEmpty()) {
                     val lastVisible = state.gridState.layoutInfo.visibleItemsInfo.maxOfOrNull { it.index }
-                    if (lastVisible != null && lastVisible >= state.items.size - 8 && !(weekly && state.failed)) {
+                    if (lastVisible != null && lastVisible >= state.items.size - 8 && !state.failed) {
                         state.fetch(fromScroll = true)
                     }
                 }
@@ -362,9 +366,11 @@ internal fun CatalogGrid(
         if (state.loading || state.hasMore || retryFooter) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Box(Modifier.fillMaxWidth().heightIn(min = 60.dp), contentAlignment = Alignment.Center) {
-                    if (discover && !state.failed) {
+                    // A short first page cannot generate a fling to request the next one.
+                    val canScroll = state.gridState.canScrollForward || state.gridState.canScrollBackward
+                    if (discover && !state.failed && autoLoad && canScroll) {
                         if (state.loading) JasmineLoadingDots("正在加载下一页列表", 24.dp)
-                    } else if (state.loading || !autoLoad || retryFooter) {
+                    } else if (state.loading || !autoLoad || retryFooter || !canScroll) {
                         CatalogLoadStatus(state, onReauthenticate)
                     }
                 }
@@ -404,7 +410,15 @@ internal fun CatalogGridSkeleton(
 private fun CatalogLoadStatus(state: CatalogState, onReauthenticate: (() -> Unit)?) {
     when {
         state.loading -> JasmineLoadingDots("正在加载下一页列表")
-        state.failed -> JasmineRetryButton("列表", onRetry = { state.fetch() })
+        state.failed -> {
+            val issue = state.failure ?: return
+            val login = LocalSignIn.current
+            when {
+                issue.needsLogin -> TextButton(onClick = onReauthenticate ?: login) { Text("登录后继续加载") }
+                issue.unavailable -> Text(issue.reason, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                else -> TextButton(onClick = { state.fetch() }) { Text("${issue.reason}，点击重试") }
+            }
+        }
         state.items.isEmpty() -> Text("暂无结果", color = MaterialTheme.colorScheme.onSurfaceVariant)
         else -> TextButton(onClick = { state.fetch() }) { Text("加载下一页") }
     }

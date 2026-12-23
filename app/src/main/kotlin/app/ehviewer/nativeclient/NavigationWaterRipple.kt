@@ -39,8 +39,8 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 internal class NavigationGlassBackdrop(val layer: GraphicsLayer) {
-    var coordinates: LayoutCoordinates? = null
-    var sampleTop: Int = 0
+    val offsetY: Float get() = -samplePadding.toFloat()
+    var samplePadding: Int = 0
 }
 
 @Composable
@@ -88,17 +88,13 @@ internal fun NavigationWaterRipple(
                     val visibility = opacity()
                     if (radius <= 0f || time >= 1f || visibility <= 0f) return@onDrawBehind
                     val rippleCoordinates = coordinates
-                    val backdropCoordinates = backdrop.coordinates
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null &&
-                        rippleCoordinates?.isAttached == true && backdropCoordinates?.isAttached == true &&
+                        rippleCoordinates?.isAttached == true &&
                         glassCoordinates?.isAttached == true && backdrop.layer.size != IntSize.Zero
                     ) {
-                        val backdropOffset = rippleCoordinates.localPositionOf(
-                            backdropCoordinates, Offset(0f, backdrop.sampleTop.toFloat()),
-                        )
                         val glassOffset = rippleCoordinates.localPositionOf(glassCoordinates, Offset.Zero)
                         sampledGlass.record(size = layerSize) {
-                            translate(backdropOffset.x, backdropOffset.y) { drawLayer(backdrop.layer) }
+                            translate(glassOffset.x, glassOffset.y + backdrop.offsetY) { drawLayer(backdrop.layer) }
                             translate(glassOffset.x, glassOffset.y) {
                                 drawRect(glass, size = Size(glassCoordinates.size.width.toFloat(), glassCoordinates.size.height.toFloat()))
                             }

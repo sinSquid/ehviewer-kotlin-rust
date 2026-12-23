@@ -57,6 +57,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
@@ -220,7 +221,9 @@ internal fun JasmineModal(
     }
     val scrim = (glass.scrimOpacity ?: LocalJasmineColors.current.glass.scrimAlpha).coerceIn(0f, 1f)
     val panel: @Composable (Modifier) -> Unit = { modifier ->
-        JasmineModalSurface(modifier, layout, glass, scrollBody, contentSpacing, requestClose, header, footer, overlay, content)
+        // Dialog and ModalBottomSheet draw outside the activity's content layer.
+        val hidden = (sheetState != null || !inWindow) && LocalBackgroundShield.current
+        JasmineModalSurface(if (hidden) modifier.alpha(0f) else modifier, layout, glass, scrollBody, contentSpacing, requestClose, header, footer, overlay, content)
     }
     if (sheetState != null) {
         ModalBottomSheet(

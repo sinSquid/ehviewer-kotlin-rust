@@ -39,6 +39,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
@@ -87,8 +88,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import org.json.JSONObject
 @Composable
-internal fun AlbumOverview(g:JSONObject,api:Api,authors:List<String>,saved:Int?,favorite:Boolean,canRead:Boolean,
-    read:(Int)->Unit, search:(String)->Unit, remote:()->Unit, toggle:()->Unit, download:()->Unit) {
+internal fun AlbumOverview(g:JSONObject,api:Api,authors:List<GalleryTag>,saved:Int?,favorite:Boolean,canRead:Boolean,
+    localActionsEnabled:Boolean, read:(Int, Boolean)->Unit, search:(String)->Unit, remote:()->Unit, toggle:()->Unit, download:()->Unit) {
     val colors=MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(bottom=6.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
                 Box(Modifier.fillMaxWidth()) {
@@ -117,20 +118,20 @@ internal fun AlbumOverview(g:JSONObject,api:Api,authors:List<String>,saved:Int?,
                 }
                 Row(Modifier.fillMaxWidth().height(48.dp),verticalAlignment=Alignment.CenterVertically){
                     val actionColors=LocalActionIconColors.current
-                    AlbumActionIcon(JasmineGlyph.ReadBeginning,"从零开始",canRead,actionColors.read){read(0)}
-                    AlbumActionIcon(JasmineGlyph.Play,"继续阅读",saved!=null,actionColors.continueRead){saved?.let(read)}
+                    AlbumActionIcon(JasmineGlyph.ReadBeginning,"从零开始",canRead,actionColors.read){read(0, false)}
+                    AlbumActionIcon(JasmineGlyph.Play,"继续阅读",saved!=null,actionColors.continueRead){saved?.let { read(it, true) }}
                     Spacer(Modifier.weight(1f))
                     AlbumActionIcon(JasmineGlyph.FolderMove,"站点收藏",api.session.isNotEmpty(),actionColors.moveFavorite,onClick=remote)
                     AlbumActionIcon(if(favorite) JasmineGlyph.StarFilled else JasmineGlyph.Star,
-                        if(favorite)"取消收藏" else "收藏",true,
+                        if(favorite)"取消收藏" else "收藏",localActionsEnabled,
                         if(favorite)LocalJasmineColors.current.status.starred else colors.onSurfaceVariant,onClick=toggle)
-                    AlbumDownloadIcon(JasmineGlyph.Download,"下载本书",canRead,iconSize=24.dp,onClick=download)
+                    AlbumDownloadIcon(JasmineGlyph.Download,"下载本书",canRead && localActionsEnabled,iconSize=24.dp,onClick=download)
                 }
     }
 }
 @Composable
 private fun AlbumSearchTerms(
-    terms: List<String>, separator: String, style: TextStyle, enabled: Boolean,
+    terms: List<GalleryTag>, separator: String, style: TextStyle, enabled: Boolean,
     maxLines: Int = Int.MAX_VALUE, overflowed: (Boolean) -> Unit = {}, onSearch: (String) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -139,9 +140,9 @@ private fun AlbumSearchTerms(
     val text = buildAnnotatedString {
         terms.forEachIndexed { index, term ->
             if (index > 0) append(separator)
-            if (enabled && term.isNotBlank()) {
-                withLink(LinkAnnotation.Clickable(term, link, linkInteractionListener = { onSearch(term) })) { append(term) }
-            } else append(term)
+            if (enabled && term.raw.isNotBlank()) {
+                withLink(LinkAnnotation.Clickable(term.raw, link, linkInteractionListener = { onSearch(term.raw) })) { append(term.label) }
+            } else append(term.label)
         }
     }
     Text(text, color = colors.onSurfaceVariant, style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis,
@@ -165,7 +166,7 @@ private fun AlbumActionIcon(
 ) {
     val label = if (count > 0) "$description，已选 $count 话" else description
     TooltipBox(
-        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
         tooltip = { PlainTooltip { Text(label) } },
         state = rememberTooltipState(),
     ) {

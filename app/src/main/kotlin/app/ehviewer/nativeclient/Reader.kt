@@ -1,12 +1,10 @@
 package app.ehviewer.nativeclient
 
-import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.graphics.BitmapFactory
-import android.view.WindowManager
-import android.widget.Toast
-import androidx.activity.compose.*
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
@@ -20,22 +18,19 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import androidx.core.view.*
 import kotlinx.coroutines.*
 import org.json.JSONObject
-import java.io.File
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.*
 import kotlinx.coroutines.flow.first
 import androidx.lifecycle.lifecycleScope
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.blur
 
 @Composable
 internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, close: () -> Unit) {
@@ -43,69 +38,37 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
     val notice=LocalNotice.current
     val gallery = data.getJSONObject("gallery")
     val count = maxOf(gallery.optInt("page_count"), start+1)
-    val previews=remember(data){mutableStateMapOf<Int,JSONObject>().apply{data.rows("previews").forEach{put(it.getInt("index"),it)}}}
     val offline=data.optBoolean("offline")
     val batch = remember(data) { if(offline)"[]" else data.getJSONArray("previews").toString() }
     val scope = rememberCoroutineScope()
     val prefs=remember {activity.getSharedPreferences("reading",0)}
     var page by rememberSaveable { mutableIntStateOf(start) }
-    val appearance=LocalDisplay.current
-    val display=appearance.value
+    val display = LocalDisplay.current.value
     val mode=display.mode()
     val vertical=mode==2
     val paged=display.layout==ReaderLayout.Gallery
     val strip=display.layout==ReaderLayout.ZoomScroll
     val screens=if(offline)display.offlineScreens else display.onlineScreens
-    var showDisplay by remember {mutableStateOf(false)}
-    var original by rememberSaveable { mutableStateOf(!offline && prefs.getBoolean("original",false)) }
-    var marks by remember { mutableStateOf(listOf<String>()) }
-    suspend fun updateMarks(action:String="",index:Int=page) {
-        marks=api.records(action,gallery,index).find{it.str("url")==gallery.str("url")}?.labels("marks").orEmpty()
-    }
-    LaunchedEffect(Unit){runCatching { updateMarks() }}
+    val original = !offline && display.original
     var menu by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
-    var brightness by remember { mutableFloatStateOf(prefs.getFloat("brightness",-1f)) }
-    var awake by remember { mutableStateOf(prefs.getBoolean("awake",true)) }
-    var volume by remember { mutableStateOf(prefs.getBoolean("volume",true)) }
-    var immersive by remember { mutableStateOf(prefs.getBoolean("immersive",true)) }
-    var orientation by remember { mutableIntStateOf(prefs.getInt("orientation",-1)) }
-    var quota by remember { mutableStateOf("额度未知") }
-    var saving by remember { mutableStateOf<PageSource?>(null) }
-    val reloads=remember(original){mutableStateMapOf<Int,Int>()}
-    val paths = remember(original) { mutableStateMapOf<Int,PageSource>() }
-    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/*")) { uri ->
-        val file = saving
-        if (uri != null && file != null) scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                runCatching {
-                    activity.contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
-                }.isSuccess
-            }
-            notice.show(if(ok) "已保存" else "保存失败")
-        }
+    var edgeStretch by remember { mutableStateOf(true) }
+    var resumeFraction by rememberSaveable { mutableFloatStateOf(if (fraction.isFinite()) fraction.coerceIn(0f, 1f) else 0f) }
+    val reloads = remember(original) { mutableStateMapOf<Int, Int>() }
+    val loaded = remember(original) { mutableStateMapOf<Int, Boolean>() }
+    // Retain dimensions across lazy item disposal, including failed reloads.
+    val ratios = remember(data) { mutableMapOf<Int, Float>() }
+    fun toggleMenu() {
+        if (menu) settings = false
+        menu = !menu
     }
-    BackHandler { if(settings) settings=false else if(menu) menu=false else close() }
-    DisposableEffect(awake,brightness,immersive,orientation) {
-        val w = activity.window
-        val previous = w.attributes.screenBrightness
-        val controller = WindowCompat.getInsetsController(w,w.decorView)
+    BackHandler { if (settings) settings = false else if (menu) menu = false else close() }
+    DisposableEffect(display.immersive) {
+        val window = activity.window
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
         val bars = WindowInsetsCompat.Type.systemBars()
-        if(awake) w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        w.attributes = w.attributes.apply { screenBrightness=brightness }
-        if(immersive) controller.hide(bars)
-        activity.requestedOrientation = orientation
-        onDispose {
-            w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            w.attributes = w.attributes.apply { screenBrightness=previous }
-            controller.show(bars)
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
-    }
-    LaunchedEffect(mode,original,awake,volume,immersive,orientation,brightness){
-        prefs.edit().putInt("mode",mode).apply{if(!offline)putBoolean("original",original)}.putBoolean("awake",awake)
-            .putBoolean("volume",volume).putBoolean("immersive",immersive).putInt("orientation",orientation)
-            .putFloat("brightness",brightness).apply()
+        if (display.immersive) controller.hide(bars) else controller.show(bars)
+        onDispose { if (display.immersive) controller.show(bars) }
     }
     var backward by remember {mutableStateOf(false)}
     val quality = if(original) "original" else "normal"
@@ -119,13 +82,16 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
     DisposableEffect(api) {
         onDispose { activity.lifecycleScope.launch { runCatching { api.call("stop") } } }
     }
-    Box(Modifier.fillMaxSize().then(if(showDisplay && canBlurBackdrop) Modifier.blur(18.dp) else Modifier).background(display.backdrop.color)) {
+    Box(Modifier.fillMaxSize().background(display.backdrop.color)) {
         val width=androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
         val viewportHeight=androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
         val density=androidx.compose.ui.platform.LocalDensity.current
         val (left,right)=display.readerEdges(with(density){width.dp.roundToPx()})
         val inset=with(density){Modifier.absolutePadding(left=left.toDp(),right=right.toDp())}
         key(mode,display.layout) {
+            val restorePage = remember { page }
+            val restoreFraction = remember { resumeFraction }
+            var restoring by remember { mutableStateOf(!paged && restoreFraction > 0f) }
             val list = rememberLazyListState(page)
             val pager = rememberPagerState(page) { count }
             var stripScale by remember {mutableFloatStateOf(1f)}
@@ -142,8 +108,15 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
             BackHandler(strip && stripScale>1f){stripScale=1f;panX=0f}
             LaunchedEffect(page,quality,screens,stripScale) {
                 val anchor=page
-                request("focus",anchor)
-                snapshotFlow { paths[anchor] }.first { it!=null }
+                try {
+                    request("focus", anchor)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: ApiError) {
+                    return@LaunchedEffect
+                }
+                // Both success and failure allow preloading past the visible pages.
+                snapshotFlow { loaded[anchor] }.first { it != null }
                 delay(200)
                 val view=list.layoutInfo
                 val extent=(view.viewportEndOffset-view.viewportStartOffset).coerceAtLeast(1)
@@ -171,74 +144,95 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                     catch(_:Exception){break}
                 }
             }
-            var restoring by remember {mutableStateOf(!paged && fraction>0 && start==page)}
-            LaunchedEffect(mode,quality,page,paths[start]){
-                if(!restoring) return@LaunchedEffect
-                if(page!=start) {
-                    restoring=false
-                } else if(paths[start]!=null){
-                    withFrameNanos {}
-                    val h=list.layoutInfo.visibleItemsInfo.firstOrNull{it.index==start}?.size?:0
-                    if(list.firstVisibleItemIndex==start) list.scrollToItem(start,(fraction*h).toInt())
-                    restoring=false
+            var measuredSize by remember(quality) { mutableIntStateOf(0) }
+            LaunchedEffect(quality, restoring) {
+                if (!restoring) return@LaunchedEffect
+                // A decoded image can be ready before its lazy item has been laid out.
+                snapshotFlow { measuredSize > 0 || loaded[restorePage] == false }.first { it }
+                try {
+                    if (restoring && measuredSize > 0 && !list.isScrollInProgress) {
+                        val offset = (restoreFraction * measuredSize).toInt().coerceIn(0, measuredSize - 1)
+                        if (vertical) list.traceScroll("restore(${restorePage + 1},$offset)")
+                        list.scrollToItem(restorePage, offset)
+                    }
+                } finally {
+                    restoring = false
                 }
             }
-            LaunchedEffect(mode,quality){
+            LaunchedEffect(quality) {
                 snapshotFlow {
-                    val current=if(!paged)list.firstVisibleItemIndex else pager.settledPage
-                    val h=list.layoutInfo.visibleItemsInfo.firstOrNull()?.size?:0
-                    val offset=if(!paged&&h>0)list.firstVisibleItemScrollOffset.toFloat()/h else 0f
-                    if(!restoring && paths[current]!=null) current to offset else null
-                }.collect { pos->
-                    if(pos!=null) runCatching {api.records("progress",gallery,pos.first,"fraction" to pos.second.toString())}
+                    val current = if (paged) pager.settledPage else list.firstVisibleItemIndex
+                    val offset = if (!paged) list.pageFraction() else if (current == restorePage) restoreFraction else 0f
+                    if (!restoring && loaded[current] == true) current to offset else null
+                }.collect { pos ->
+                    if (pos != null) {
+                        resumeFraction = pos.second
+                        runCatching { api.records("progress", gallery, pos.first, "fraction" to pos.second.toString()) }
+                    }
                 }
             }
-            LaunchedEffect(mode) {
-                snapshotFlow { if(!paged) list.firstVisibleItemIndex else pager.currentPage }.collect { if(it!=page) backward=it<page;page=it }
+            LaunchedEffect(list, pager) {
+                snapshotFlow { if (paged) pager.currentPage else list.firstVisibleItemIndex }.collect {
+                    if (it != page) {
+                        backward = it < page
+                        page = it
+                        if (!restoring) resumeFraction = 0f
+                    }
+                }
             }
-            fun jump(i:Int) {
-                if(i !in 0 until count) return
-                scope.launch { if(!paged) list.scrollToItem(i) else pager.scrollToPage(i) }
-            }
-            DisposableEffect(volume) {
-                if(volume) activity.volumeTurn = { jump(page+it) }
-                onDispose { activity.volumeTurn=null }
+            fun jump(i: Int) {
+                if (i !in 0 until count) return
+                restoring = false
+                scope.launch {
+                    if (paged) pager.scrollToPage(i)
+                    else {
+                        if (vertical) list.traceScroll("jump(${i + 1})")
+                        list.scrollToItem(i)
+                    }
+                }
             }
             val render: @Composable (Int)->Unit = { index ->
                 key(index,quality) {
                     var bitmap by remember { mutableStateOf<ReaderPage?>(null) }
-                    var error by remember { mutableStateOf("") }
+                    var failure by remember { mutableStateOf<LoadFailure?>(null) }
                     var attempt by remember { mutableIntStateOf(0) }
                     var loading by remember { mutableStateOf(false) }
-                    DisposableEffect(index,quality) { onDispose { paths.remove(index) } }
+                    DisposableEffect(index,quality) { onDispose { loaded.remove(index) } }
                     val current = page == index
+                    var zoom by remember { mutableStateOf<ReaderZoom?>(null) }
                     val refresh=reloads[index]?:0
                     LaunchedEffect(refresh){
-                        if(refresh>0 && bitmap!=null){
+                        if (refresh > 0 && failure != null) {
+                            failure = null
+                            attempt++
+                        } else if (refresh > 0 && bitmap != null) {
                             try {
                                 val file=PageSource(activity.contentResolver,request("reader",index,true).getString("path"))
                                 bitmap=withContext(Dispatchers.IO){decode(file)}
-                                paths[index]=file
+                                zoom = null
+                                loaded[index]=true
                             } catch(e:CancellationException){throw e}
                             catch(_:Exception){notice.show("刷新失败，已保留原画面",ToastTone.Failure)}
                         }
                     }
                     LaunchedEffect(attempt,current) {
-                        if(bitmap!=null || error.isNotEmpty()) return@LaunchedEffect
+                        if(bitmap!=null || failure!=null) return@LaunchedEffect
                         if(!current) delay(400)
                         try {
-                            if(attempt==0)warm.remove(index)?.let{bitmap=it;paths[index]=it.file;return@LaunchedEffect}
+                            if(attempt==0)warm.remove(index)?.let{bitmap=it;loaded[index]=true;return@LaunchedEffect}
                             val file = PageSource(activity.contentResolver,request("reader",index,attempt>0).getString("path"))
                             bitmap = withContext(Dispatchers.IO) { decode(file) }
-                            paths[index] = file
+                            loaded[index] = true
                         } catch(e:CancellationException) { throw e }
                         catch(e:Exception) {
-                            if(index==start) restoring=false
-                            error=e.message ?: "加载失败"
+                            loaded[index] = false
+                            failure = when {
+                                offline && e is java.io.IOException -> LoadFailure("离线文件无法读取，请检查目录授权", "missing")
+                                else -> e.loadFailure("图片加载失败")
+                            }
                         }
                     }
                     LaunchedEffect(current,attempt) { loading=false; if(current){delay(300);loading=true} }
-                    var zoom by remember {mutableStateOf<ReaderZoom?>(null)}
                     var viewport by remember {mutableStateOf(IntSize.Zero)}
                     BackHandler(zoom!=null) {zoom=null}
                     val image = bitmap
@@ -249,13 +243,17 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                         val active=zoom ?: ReaderZoom(image,index,viewport,scale,origin)
                         zoom=if(active.apply(anchor,pan,factor)) active else null
                     }
-                    val ratio=if(image==null) .72f else image.width.toFloat()/image.height
+                    val ratio = if (image == null) ratios[index] ?: .72f else image.width.toFloat() / image.height
+                    if (image != null) SideEffect { ratios[index] = ratio }
                     val frame = when{
                         paged->Modifier.fillMaxSize()
                         vertical->Modifier.fillMaxWidth().aspectRatio(ratio/stripScale)
                         else->Modifier.fillMaxHeight().aspectRatio(ratio*stripScale)
                     }
-                    Box(frame.clipToBounds().onSizeChanged {viewport=it}.then(
+                    val measureRestore = if (restoring && index == restorePage && image != null) {
+                        Modifier.onGloballyPositioned { measuredSize = if (vertical) it.size.height else it.size.width }
+                    } else Modifier
+                    Box(frame.then(measureRestore).clipToBounds().onSizeChanged {viewport=it}.then(
                         if(zoom!=null) Modifier else (if(strip) Modifier else Modifier.readerPinch(image?:index,::zoomAt))
                         .pointerInput(image,viewport,display.doubleTap) {
                             detectTapGestures(onDoubleTap=if(display.doubleTap)({if(strip){stripScale=if(stripScale>1f)1f else 2f;panX=0f}else zoomAt(it,Offset.Zero,2f)})else null,onTap={ p ->
@@ -263,187 +261,122 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                                 when {
                                     p.x<size.width*.3 -> jump(page-dir)
                                     p.x>size.width*.7 -> jump(page+dir)
-                                    else -> menu=!menu
+                                    else -> toggleMenu()
                                 }
                             })
                         }),contentAlignment=Alignment.Center) {
-                        if(zoom!=null) ZoomedReaderPage(zoom!!.resized(viewport,true),Modifier.fillMaxSize(),{menu=!menu},display.doubleTap){zoom=null}
+                        if(zoom!=null) ZoomedReaderPage(zoom!!.resized(viewport,true),Modifier.fillMaxSize(),{toggleMenu()},display.doubleTap){zoom=null}
                         else if(image!=null) Image(image.bitmap.asImageBitmap(),"正文第 ${index+1} 页",Modifier.fillMaxSize().then(inset).graphicsLayer { if(strip && vertical){scaleX=stripScale;translationX=panX} else if(strip){scaleY=stripScale;translationY=panX} },contentScale=if(strip) ContentScale.FillBounds else ContentScale.Fit)
-                        else if(error.isNotEmpty()) Button({ error="";attempt++ }) { Text("$error · 重试") }
+                        else if (failure != null) {
+                            val issue = requireNotNull(failure)
+                            val foreground = if (display.backdrop == ReaderBackground.Black || display.backdrop == ReaderBackground.Gray) Color.White else Color.Black
+                            when {
+                                issue.code == "original" && original -> {
+                                    val change = rememberDisplayChange(prefs)
+                                    JasmineErrorState("原图不可用", "切换普通图", JasmineGlyph.Photo, foreground) {
+                                        change(display.copy(original = false))
+                                    }
+                                }
+                                issue.needsLogin -> JasmineErrorState(issue.reason, "前往登录", JasmineGlyph.Account, foreground, LocalSignIn.current)
+                                issue.code == "missing" && offline -> JasmineErrorState(issue.reason, "校验并修复", JasmineGlyph.Refresh, foreground) {
+                                    scope.launch {
+                                        try {
+                                            api.records("repair",gallery)
+                                            schedule(activity,api.site)
+                                            notice.show("已提交校验，请在离线书架查看进度")
+                                        } catch (e: CancellationException) { throw e }
+                                        catch (_: Exception) { notice.show("校验任务提交失败",ToastTone.Failure) }
+                                    }
+                                }
+                                issue.unavailable -> JasmineErrorState(issue.reason, "返回详情", JasmineGlyph.Back, foreground, close)
+                                else -> JasmineErrorState(issue.reason, "点击重试", tint = foreground) { failure=null; attempt++ }
+                            }
+                        }
                         else if(loading) JasmineImageLoading("正在加载")
                     }
                 }
             }
-            when {
-                paged && vertical -> VerticalPager(state=pager) { render(it) }
-                paged -> HorizontalPager(state=pager,reverseLayout=mode==1) { render(it) }
-                vertical -> LazyColumn(state=list,modifier=stripGesture) { items(count) { render(it) } }
-                else -> LazyRow(state=list,reverseLayout=mode==1,modifier=stripGesture){items(count){render(it)}}
+            val scrolling = if (paged) Modifier else stripGesture.readerScrollInput(list, BuildConfig.DEBUG && vertical) {
+                restoring = false
             }
-            var bookmarks by remember {mutableStateOf(false)}
-            if(bookmarks) {
-                val feedback=remember {JasmineToastState()}
-                val modalScope=rememberCoroutineScope()
-                var opening by remember {mutableStateOf<Int?>(null)}
-                JasmineDialog("本书书签",{bookmarks=false},scrollable=true,toast=feedback){
-                    if(marks.isEmpty()) Text("暂无书签")
-                    marks.forEach{p->
-                        val index=p.toInt()
-                        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                            TextButton(onClick={
-                                opening=index
-                                modalScope.launch{
-                                    try{
-                                        if(index !in 0 until count)error("页码超出范围")
-                                        if(paths[index]==null && warm.get(index)==null){
-                                            val source=PageSource(activity.contentResolver,request("reader",index).getString("path"))
-                                            val loaded=withContext(Dispatchers.IO){decode(source)}
-                                            warm.put(index,loaded)
-                                        }
-                                        jump(index)
-                                        bookmarks=false
-                                        menu=false
-                                    }catch(e:CancellationException){throw e}
-                                    catch(_:Exception){feedback.show("无法打开书签，已保留当前页",ToastTone.Failure)}
-                                    finally{opening=null}
-                                }
-                            },enabled=opening==null,modifier=Modifier.weight(1f)){
-                                previews[index]?.let{Cover(api,it.str("thumbnail"),Modifier.size(40.dp,51.dp),it.optJSONArray("crop"))}
-                                JasmineActionLabel("第 ${index+1} 页",opening==index,"正在打开书签")
-                            }
-                            ShelfIconButton(JasmineGlyph.Trash,"删除第 ${index+1} 页书签",opening==null,LocalActionIconColors.current.delete){
-                                modalScope.launch {
-                                    try{
-                                        updateMarks("unmark",index)
-                                        feedback.show("已删除第 ${index+1} 页书签",ToastTone.Success){
-                                            scope.launch {runCatching{updateMarks("mark",index)}.onFailure{notice.show("撤销失败",ToastTone.Failure)}}
-                                        }
-                                    }catch(e:CancellationException){throw e}
-                                    catch(_:Exception){feedback.show("删除失败",ToastTone.Failure)}
-                                }
-                            }
-                        }
-                    }
+            when {
+                paged && vertical -> VerticalPager(state = pager) { render(it) }
+                paged -> HorizontalPager(state = pager, reverseLayout = mode == 1) { render(it) }
+                vertical -> LazyColumn(
+                    state = list, modifier = scrolling,
+                    overscrollEffect = if (edgeStretch) rememberOverscrollEffect() else null,
+                ) { items(count) { render(it) } }
+                else -> LazyRow(state = list, reverseLayout = mode == 1, modifier = scrolling) {
+                    items(count) { render(it) }
                 }
             }
-            if(menu) {
+            if (menu) {
                 val controlInsets=WindowInsets.safeDrawing
                 val title=gallery.str("title")
-            JasmineGlass(Modifier.align(Alignment.TopCenter).fillMaxWidth()
-,
-                fillOpacity = 0.65f,
-                shape = RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)) {
-                Row(Modifier.fillMaxWidth()
-                    .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal))
-                    .heightIn(min = 48.dp).padding(end = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { close() },
-                        modifier = Modifier.size(48.dp).semantics { contentDescription = "返回" }) {
-                        Box(Modifier.padding(top = 8.dp).height(40.dp), contentAlignment = Alignment.Center) {
+                JasmineGlass(Modifier.align(Alignment.TopCenter).fillMaxWidth(),
+                    fillOpacity = 0.65f,
+                    shape = RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)) {
+                    Row(Modifier.fillMaxWidth()
+                        .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
+                        .heightIn(min = 48.dp).padding(end = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = close, modifier = Modifier.semantics { contentDescription = "返回" }) {
                             JasmineIcon(JasmineGlyph.Back, color = MaterialTheme.colorScheme.onSurface)
                         }
-                    }
-                    Box(Modifier.weight(1f).padding(top = 8.dp).heightIn(min = 40.dp),
-                        contentAlignment = Alignment.CenterStart) {
-                        Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-            }
-            JasmineGlass(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
-                shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)) {
-
-                Column(Modifier.navigationBarsPadding().padding(horizontal=12.dp).verticalScroll(rememberScrollState())) {
-                    var drag by remember { mutableStateOf<Float?>(null) }
-                    Slider(drag ?: page.toFloat(),{drag=it},enabled=count>1,valueRange=0f..maxOf(count-1,1).toFloat(),
-                        onValueChangeFinished={drag?.let {jump(it.toInt())};drag=null})
-                    if(settings) {
-                        LaunchedEffect(Unit) {
-                            if(!offline && api.session.isNotEmpty()) runCatching {
-                                val q=api.call("quota")
-                                quota="已用 "+q.str("used")+" · 剩余 "+q.str("left")
-                            }
-                        }
-                        Row(verticalAlignment=Alignment.CenterVertically) {
-                            Text("亮度")
-                            Slider(brightness.coerceAtLeast(0f),{brightness=it.coerceAtLeast(.02f)},Modifier.weight(1f))
-                            TextButton({brightness=-1f}) {Text("系统")}
-                        }
-                        TextButton({showDisplay=true}){Text("外观与阅读偏好")}
-                        ReaderSwitch("原图",original,!offline){original=it}
-                        ReaderSwitch("音量键翻页",volume,true){volume=it}
-                        ReaderSwitch("保持常亮",awake,true){awake=it}
-                        ReaderSwitch("沉浸模式",immersive,true){immersive=it}
-                        Row(Modifier.horizontalScroll(rememberScrollState())) {
-                            TextButton({orientation=when(orientation){-1->1;1->0;else->-1}}) {
-                                Text(when(orientation){1->"竖屏";0->"横屏";else->"自动旋转"})
-                            }
-                            val file=paths[page]
-                            TextButton({
-                                saving=file
-                                scope.launch { val ext=withContext(Dispatchers.IO){runCatching {extension(file!!)}.getOrDefault("img")};saver.launch("EH-${gallery.str("gid")}-${page+1}.$ext") }
-                            },enabled=file!=null){Text("保存")}
-                            TextButton({
-                                scope.launch {
-                                    runCatching {
-                                        val out=withContext(Dispatchers.IO){
-                                            val dir=File(activity.cacheDir,"shared").apply{mkdirs()}
-                                            file!!.copyTo(File(dir,"${gallery.str("gid")}-${page+1}."+extension(file)))
+                JasmineGlass(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
+                    shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)) {
+                    Column(Modifier.fillMaxWidth().heightIn(max = viewportHeight.dp * .75f)
+                        .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
+                        .padding(horizontal = 12.dp)) {
+                        if (settings) {
+                            val change = rememberDisplayChange(prefs)
+                            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ReaderPreferences(display, offline) { next ->
+                                    if (next.layout != display.layout || next.direction != display.direction) {
+                                        if (!restoring) {
+                                            page = if (paged) pager.currentPage else list.firstVisibleItemIndex
+                                            resumeFraction = if (!paged) list.pageFraction()
+                                                else if (page == restorePage) restoreFraction else 0f
                                         }
-                                        val uri=FileProvider.getUriForFile(activity,activity.packageName+".images",out)
-                                        val intent=Intent(Intent.ACTION_SEND).setType("image/*")
-                                            .putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        activity.startActivity(Intent.createChooser(intent,null))
-                                    }.onFailure {notice.show("分享失败")}
+                                    }
+                                    change(next)
                                 }
-                            },enabled=file!=null){Text("分享")}
-                            Text(quota,Modifier.align(Alignment.CenterVertically))
-                        }
-                    } else if(display.thumbnails) {
-                        val thumbnails=rememberLazyListState(page)
-                        LaunchedEffect(page){if(thumbnails.layoutInfo.visibleItemsInfo.none{it.index==page}) thumbnails.scrollToItem(page)}
-                        LaunchedEffect(thumbnails.firstVisibleItemIndex,page){
-                            delay(180)
-                            val missing=thumbnails.layoutInfo.visibleItemsInfo.firstOrNull{!previews.containsKey(it.index)}
-                            if(!offline && missing!=null)runCatching{
-                                request("preview_batch",missing.index).rows("items").forEach{previews[it.getInt("index")]=it}
-                            }
-                        }
-                        LazyRow(state=thumbnails,horizontalArrangement=Arrangement.spacedBy(4.dp)){
-                            items(count){ i->
-                                val p=previews[i]
-                                Box(Modifier.size(48.dp).then(if(i==page) Modifier.border(2.dp,MaterialTheme.colorScheme.primary,RoundedCornerShape(5.dp)) else Modifier)
-                                    .clickable{jump(i);menu=false}.semantics{contentDescription="跳到第 ${i+1} 页"}.padding(3.dp),contentAlignment=Alignment.Center){
-                                    if(p==null) Text("${i+1}") else Cover(api,p.str("thumbnail"),Modifier.fillMaxSize(),p.optJSONArray("crop"))
+                                if (BuildConfig.DEBUG && vertical && !paged) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("边缘拉伸（调试）", Modifier.weight(1f))
+                                        Switch(checked = edgeStretch, onCheckedChange = { edgeStretch = it })
+                                    }
                                 }
                             }
                         }
-                    }
-                    Row(Modifier.fillMaxWidth().heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically){
-                        ShelfIconButton(JasmineGlyph.Refresh,"刷新当前页",paths.containsKey(page)){reloads[page]=(reloads[page]?:0)+1}
-                        TextButton({showDisplay=true}){Text(listOf("向右","向左","纵滚")[mode])}
-                        Text("${(drag?.toInt()?:page)+1}/$count",Modifier.weight(1f))
-                        val marked=page.toString() in marks
-                        ShelfIconButton(if(marked) JasmineGlyph.BookmarkFilled else JasmineGlyph.Bookmark,if(marked)"移除当前页书签" else "添加当前页书签"){
-                            val index=page
-                            scope.launch {runCatching{updateMarks(if(marked)"unmark" else "mark",index)}.onFailure{notice.show("书签操作失败",ToastTone.Failure)}}
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                            ShelfIconButton(JasmineGlyph.Refresh, "刷新当前页", loaded[page] != null) {
+                                reloads[page] = (reloads[page] ?: 0) + 1
+                            }
+                            Text("${page + 1} / $count", Modifier.weight(1f))
+                            ShelfIconButton(JasmineGlyph.Settings, if (settings) "收起阅读设置" else "阅读设置") {
+                                settings = !settings
+                            }
                         }
-                        ShelfIconButton(JasmineGlyph.Book,"本书书签"){bookmarks=true}
-                        ShelfIconButton(JasmineGlyph.Settings,"阅读设置"){settings=!settings}
                     }
                 }
+            } else if (display.showPageNumber) {
+                Row(Modifier.align(Alignment.BottomEnd).safeDrawingPadding().padding(end = 12.dp, bottom = 8.dp)
+                    .background(Color.Black.copy(alpha = .55f), RoundedCornerShape(50))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)) {
+                    Text("${page + 1}", color = Color.White, fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium, fontSize = 12.sp, lineHeight = 16.sp)
+                    Text(" / $count", color = Color.White.copy(alpha = .7f),
+                        fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp)
+                }
             }
-            }
-            else if(display.showPageNumber) Text("${page+1} / $count",Modifier.align(Alignment.BottomEnd).safeDrawingPadding()
-                .background(Color.Black.copy(alpha=.6f)).padding(6.dp),color=Color.White,style=MaterialTheme.typography.labelSmall)
         }
     }
-    if(showDisplay) DisplaySettingsDialog(display,true,{showDisplay=false}){ saveDisplay(prefs,appearance,it) }
-}
-
-private fun extension(file:PageSource):String {
-    val o=BitmapFactory.Options().apply { inJustDecodeBounds=true }
-    file.decode(o)
-    return o.outMimeType?.substringAfter('/') ?: "jpg"
 }
 
 private fun decode(file:PageSource):ReaderPage {
@@ -455,13 +388,4 @@ private fun decode(file:PageSource):ReaderPage {
     while(maxOf(o.outHeight,o.outWidth)/o.inSampleSize>4096) o.inSampleSize*=2
     o.inJustDecodeBounds=false
     return ReaderPage(file,file.decode(o) ?: error("解码失败"),width,height)
-}
-
-@Composable
-private fun ReaderSwitch(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f))
-        androidx.compose.material3.Switch(checked, onChange, enabled = enabled,
-            modifier = Modifier.semantics { contentDescription = label })
-    }
 }
