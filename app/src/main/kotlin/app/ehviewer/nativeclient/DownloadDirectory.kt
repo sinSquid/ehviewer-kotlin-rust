@@ -36,6 +36,12 @@ internal class PageSource(private val resolver: android.content.ContentResolver,
     fun decode(options:android.graphics.BitmapFactory.Options)=inputStream().use {
         android.graphics.BitmapFactory.decodeStream(it,null,options)
     }
+    fun bounds(): android.util.Size {
+        val options=android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds=true }
+        decode(options)
+        check(options.outWidth > 0 && options.outHeight > 0) { "无效图片尺寸" }
+        return android.util.Size(options.outWidth, options.outHeight)
+    }
     fun copyTo(target:File):File {
         inputStream().use {input->target.outputStream().use{input.copyTo(it)}}
         return target

@@ -276,6 +276,8 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                             }
                             if (!current) delay(400)
                             val file = PageSource(activity.contentResolver,request("reader",index,attempt>0).getString("path"))
+                            val bounds=withContext(Dispatchers.IO) { file.bounds() }
+                            ratios[index]=bounds.width.toFloat()/bounds.height.toFloat()
                             bitmap = withContext(Dispatchers.IO) { decode(file) }
                             loaded[index] = true
                         } catch(e:CancellationException) { throw e }
