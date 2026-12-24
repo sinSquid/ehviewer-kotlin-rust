@@ -139,20 +139,30 @@ fn comment_rows(root: ElementRef) -> Vec<V> {
     let body = sel(".c6");
     let mut comments = Vec::new();
     for e in root.select(&body) {
-        let container = e.ancestors().filter_map(ElementRef::wrap)
+        let container = e
+            .ancestors()
+            .filter_map(ElementRef::wrap)
             .find(|parent| parent.value().classes().any(|c| c == "c1"));
         let author = container.and_then(|c| field(c, ".c3 a"));
         let posted = container.and_then(|c| field(c, ".c3")).map(|header| {
             let raw = header.split(" by:").next().unwrap_or(&header).trim();
-            raw.strip_prefix("Posted on ").unwrap_or(raw).trim().to_owned()
+            raw.strip_prefix("Posted on ")
+                .unwrap_or(raw)
+                .trim()
+                .to_owned()
         });
-        let score = container.and_then(|c| field(c, "[id^=score], .c5 span"))
+        let score = container
+            .and_then(|c| field(c, "[id^=score], .c5 span"))
             .and_then(|s| s.trim().parse::<i64>().ok());
         let mut text = String::new();
         for child in e.descendants() {
             if let Some(t) = child.value().as_text() {
                 text.push_str(t);
-            } else if child.value().as_element().is_some_and(|el| el.name() == "br") {
+            } else if child
+                .value()
+                .as_element()
+                .is_some_and(|el| el.name() == "br")
+            {
                 text.push('\n');
             }
         }
@@ -245,8 +255,11 @@ fn parse(html: &str, base: &str, detail: Option<V>) -> R<V> {
         let current_url = Url::parse(string(&g, "url")).ok();
         let has_more_comments = current_url.is_some_and(|current| {
             root.select(&sel("a[href*='hc=1']"))
-                .filter(|a| !a.ancestors().filter_map(ElementRef::wrap)
-                    .any(|parent| parent.value().classes().any(|c| c == "c6")))
+                .filter(|a| {
+                    !a.ancestors()
+                        .filter_map(ElementRef::wrap)
+                        .any(|parent| parent.value().classes().any(|c| c == "c6"))
+                })
                 .filter_map(|a| current.join(a.attr("href")?).ok())
                 .any(|url| {
                     url.origin() == current.origin()

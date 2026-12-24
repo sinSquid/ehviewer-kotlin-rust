@@ -481,11 +481,11 @@ mod tests {
         mutate(&v).unwrap();
         assert_eq!(acknowledge(&v).unwrap()["accepted"], true);
         assert_eq!(acknowledge(&v).unwrap()["accepted"], false);
-        for action in ["cancel","pause","resume","enqueue"] {
-            v["action"]=json!(action);
-            let record=mutate(&v).unwrap();
-            assert_eq!(record["items"][0]["state"],"complete");
-            assert_eq!(record["items"][0]["done"],1);
+        for action in ["cancel", "pause", "resume", "enqueue"] {
+            v["action"] = json!(action);
+            let record = mutate(&v).unwrap();
+            assert_eq!(record["items"][0]["state"], "complete");
+            assert_eq!(record["items"][0]["done"], 1);
         }
         assert_eq!(
             offline(&v, 2, 0).unwrap(),

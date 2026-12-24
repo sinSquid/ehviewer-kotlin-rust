@@ -21,7 +21,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.*
 import org.json.*
 
-private val categories = listOf("其他","同人","漫画","画师 CG","游戏 CG","图集","Cosplay","亚洲写真","非成人","西方")
+private val categories = listOf(
+    "其他" to 0x001,
+    "同人" to 0x002,
+    "漫画" to 0x004,
+    "画师 CG" to 0x008,
+    "游戏 CG" to 0x010,
+    "图集" to 0x020,
+    "Cosplay" to 0x040,
+    "亚洲写真" to 0x080,
+    "非成人" to 0x100,
+    "西方" to 0x200,
+)
 
 @Composable
 internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit, login: ()->Unit) {
@@ -282,10 +293,9 @@ private fun Filters(api: Api, f: MutableMap<String,String>, search: ()->Unit) {
         }
         Text("排除分类")
         Row(Modifier.horizontalScroll(rememberScrollState())) {
-            categories.forEachIndexed { i,n ->
+            categories.forEach { (name, bit) ->
                 val mask=f["exclude"]?.toIntOrNull() ?: 0
-                val bit=1 shl i
-                DiscoverCategoryTab("category$i",n,mask and bit != 0){f["exclude"]=(mask xor bit).toString()}
+                DiscoverCategoryTab("category$bit",name,mask and bit != 0){f["exclude"]=(mask xor bit).toString()}
             }
         }
         Row {

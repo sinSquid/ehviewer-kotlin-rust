@@ -228,7 +228,13 @@ fn locate(v: &V, g: &V, index: usize, base: &str) -> R<V> {
 
 // One budget for both sides of the visible interval. Prefer the direction of travel
 // at each distance, and continue on the other side when an edge runs out.
-fn preload_order(first: usize, last: usize, total: usize, backward: bool, count: usize) -> Vec<usize> {
+fn preload_order(
+    first: usize,
+    last: usize,
+    total: usize,
+    backward: bool,
+    count: usize,
+) -> Vec<usize> {
     let mut before = (0..first).rev();
     let mut after = (last + 1)..total;
     let mut targets = Vec::with_capacity(count);
@@ -326,7 +332,7 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
         };
         return Ok(json!({"targets": targets}));
     }
-    let distance=string(v,"distance").parse::<usize>().unwrap_or(1).max(1);
+    let distance = string(v, "distance").parse::<usize>().unwrap_or(1).max(1);
     let adjacent = if v["backward"] == "true" {
         index.checked_sub(distance)
     } else {
