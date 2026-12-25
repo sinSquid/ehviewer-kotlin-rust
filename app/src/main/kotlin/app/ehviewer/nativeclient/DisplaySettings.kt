@@ -67,6 +67,7 @@ internal data class DisplaySettings(
     val original: Boolean = false,
     val immersive: Boolean = true,
     val doubleTap: Boolean = true,
+    val pinch: Boolean = true,
     val preloadCount: Int = 2,
     val fixedMargin: Boolean = false,
     val marginPercent: Int = 0,
@@ -75,7 +76,7 @@ internal data class DisplaySettings(
 ) {
     fun encode(): String = JSONObject().put("theme", theme.name).put("layout", layout.name)
         .put("direction", direction.name).put("startup", startupImage).put("showPageNumber", showPageNumber)
-        .put("doubleTap", doubleTap)
+        .put("doubleTap", doubleTap).put("pinch", pinch)
         .put("fixedMargin", fixedMargin).put("marginPercent", marginPercent)
         .put("marginDp", marginDp).put("backdrop", backdrop.name)
         .put("preloadCount", preloadCount).toString()
@@ -95,6 +96,7 @@ internal data class DisplaySettings(
                 json.optString("startup").takeIf { it.isNotBlank() },
                 json.optBoolean("showPageNumber", true),
                 doubleTap = json.optBoolean("doubleTap", true),
+                pinch = json.optBoolean("pinch", true),
                 preloadCount = json.optInt("preloadCount").takeIf { it in preloadOptions } ?: 2,
                 fixedMargin = json.optBoolean("fixedMargin", false),
                 marginPercent = json.optInt("marginPercent", 0).coerceIn(0, 10),
@@ -183,6 +185,7 @@ internal fun ReaderPreferences(option: DisplaySettings, offline: Boolean, change
     ReaderSwitch("沉浸模式", option.immersive, true) { change(option.copy(immersive = it)) }
     ReaderSwitch("显示阅读进度", option.showPageNumber, true) { change(option.copy(showPageNumber = it)) }
     ReaderSwitch("双击放大与还原", option.doubleTap, true) { change(option.copy(doubleTap = it)) }
+    ReaderSwitch("捏合缩放", option.pinch, true) { change(option.copy(pinch = it)) }
     ReaderAppearance(option, true, change)
     PreferenceSelect("图片预加载", DisplaySettings.preloadOptions.map { it to "$it 张" }, option.preloadCount, true,
         spacing = JasmineSelectSpacing.Compact) {
@@ -191,7 +194,7 @@ internal fun ReaderPreferences(option: DisplaySettings, offline: Boolean, change
 }
 
 @Composable
-private fun <T> PreferenceSelect(
+internal fun <T> PreferenceSelect(
     title: String, options: List<Pair<T, String>>, value: T, enabled: Boolean,
     spacing: JasmineSelectSpacing = JasmineSelectSpacing.Normal, choose: (T) -> Unit,
 ) {

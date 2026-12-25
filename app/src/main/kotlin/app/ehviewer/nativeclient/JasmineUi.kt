@@ -660,8 +660,8 @@ internal fun JasmineTab(label: String, selected: Boolean, onClick: () -> Unit, e
         Text(label, Modifier.padding(horizontal = 10.dp), maxLines = 1,
             color = if (selected) colors.primary else colors.onSurfaceVariant,
             style = MaterialTheme.typography.labelLarge,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
-        if (selected) Box(Modifier.align(Alignment.BottomCenter).width(21.dp).height(2.dp)
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal)
+        if (selected) Box(Modifier.align(Alignment.BottomCenter).width(24.dp).height(3.dp)
             .background(colors.primary, RoundedCornerShape(1.dp)))
     }
 }

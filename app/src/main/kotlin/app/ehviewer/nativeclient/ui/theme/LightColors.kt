@@ -47,7 +47,7 @@ internal val lightColors = JasmineColors(
     status = StatusColors(
         success = Color(0xFF007668), failure = Color(0xFFAD4235),
         paused = Color(0xFF536B85), retry = Color(0xFFA04D19), downloadFailed = Color(0xFFBE672D),
-        starred = Color(0xFFE7A125), views = Color(0xFF52799F),
+        starred = Color(0xFFB16B00), views = Color(0xFF52799F),
         likes = Color(0xFFC65B59), photos = Color(0xFF318479),
     ),
     glass = GlassColors(

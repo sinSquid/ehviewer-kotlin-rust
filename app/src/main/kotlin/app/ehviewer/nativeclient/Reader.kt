@@ -31,9 +31,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.*
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import android.util.Size
 import androidx.lifecycle.lifecycleScope
 import java.util.concurrent.atomic.AtomicLong
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.blur
 
 // Assign before dispatching to IO so delayed native calls cannot supersede a newer viewport.
 private val nextFocus = AtomicLong()
@@ -61,8 +65,9 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
     var resumeFraction by rememberSaveable { mutableFloatStateOf(if (fraction.isFinite()) fraction.coerceIn(0f, 1f) else 0f) }
     val reloads = remember(original) { mutableStateMapOf<Int, Int>() }
     val loaded = remember(original) { mutableStateMapOf<Int, Boolean>() }
+    val displayed = remember(original) { mutableStateMapOf<Int, Boolean>() }
     // Retain dimensions across lazy item disposal, including failed reloads.
-    val ratios = remember(data) { mutableMapOf<Int, Float>() }
+    val ratios = remember(original) { mutableStateMapOf<Int, Float>() }
     fun toggleMenu() {
         if (menu) settings = false
         menu = !menu
@@ -87,6 +92,28 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
     val warm=remember(quality){object:android.util.LruCache<Int,ReaderPage>(32*1024*1024){
         override fun sizeOf(key:Int,value:ReaderPage)=value.bitmap.allocationByteCount
     }}
+    val decodeLocks = remember(quality) { mutableMapOf<Int, Mutex>() }
+    val preloadDecode = remember(quality) { Mutex() }
+    suspend fun decodePage(index: Int, response: JSONObject, budget: Int? = null, refresh: Boolean = false): ReaderPage? =
+        decodeLocks.getOrPut(index) { Mutex() }.withLock {
+            if (!refresh) warm.get(index)?.let { return@withLock it }
+            val file = PageSource(activity.contentResolver, response.getString("path"))
+            val width = response.optInt("width")
+            val height = response.optInt("height")
+            val bounds = if (width > 0 && height > 0) Size(width, height)
+                else withContext(Dispatchers.IO) { file.bounds() }
+            if (!refresh) ratios[index] = bounds.width.toFloat() / bounds.height
+            // Publish a started decode even if its page moves outside the viewport.
+            withContext(NonCancellable) {
+                val available = budget?.coerceAtMost(warm.maxSize() - warm.size())
+                val decoded = withContext(Dispatchers.IO) { decodeWithinBudget(file, bounds, available) }
+                    ?: return@withContext null
+                if (refresh) warm.remove(index)
+                if (decoded.bitmap.allocationByteCount <= warm.maxSize()) warm.put(index, decoded)
+                ratios[index] = bounds.width.toFloat() / bounds.height
+                decoded
+            }
+        }
     DisposableEffect(api) {
         onDispose {
             val last = activeFocus.longValue
@@ -95,12 +122,14 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
             }
         }
     }
-    Box(Modifier.fillMaxSize().background(display.backdrop.color)) {
-        val width=androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
-        val viewportHeight=androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
+    BoxWithConstraints(Modifier.fillMaxSize().background(display.backdrop.color)) {
+        val width = maxWidth
+        val viewportHeight = maxHeight
         val density=androidx.compose.ui.platform.LocalDensity.current
-        val (left,right)=display.readerEdges(with(density){width.dp.roundToPx()})
+        val (left,right)=display.readerEdges(with(density){width.roundToPx()})
         val inset=with(density){Modifier.absolutePadding(left=left.toDp(),right=right.toDp())}
+        val insets = with(density) { (left + right).toDp() }
+        val contentWidth = (width - insets).coerceAtLeast(1.dp)
         key(mode,display.layout) {
             val restorePage = remember { page }
             val restoreFraction = remember { resumeFraction }
@@ -112,10 +141,10 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
             val transform = rememberTransformableState { factor,pan,_ ->
                 stripScale=(stripScale*factor).coerceIn(1f,3f)
                 val size=if(vertical) width else viewportHeight
-                val limit=with(density){size.dp.toPx()}*(stripScale-1f)/2
+                val limit=with(density){size.toPx()}*(stripScale-1f)/2
                 panX=(panX+if(vertical)pan.x else pan.y).coerceIn(-limit,limit)
             }
-            val stripGesture=if(strip) Modifier.transformable(transform,canPan={delta->
+            val stripGesture=if(strip && display.pinch) Modifier.transformable(transform,canPan={delta->
                 stripScale>1 && if(vertical) kotlin.math.abs(delta.x)>kotlin.math.abs(delta.y) else kotlin.math.abs(delta.y)>kotlin.math.abs(delta.x)
             }) else Modifier
             BackHandler(strip && stripScale>1f){stripScale=1f;panX=0f}
@@ -163,25 +192,19 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                     snapshotFlow { loaded[anchor] }.first { it != null }
                     delay(200)
                     // Keep the closest decoded pages in RAM. Farther pages still get a disk fetch.
-                    var remaining = warm.maxSize()
+                    var remaining = warm.maxSize() - warm.size()
                     for (index in targets) {
                         ensureActive()
                         if (page != anchor) break
                         if (loaded[index] == true) continue
-                        val cached = warm.get(index)
-                        if (cached != null) {
-                            remaining -= cached.bitmap.allocationByteCount
-                            continue
-                        }
+                        if (warm.get(index) != null) continue
                         try {
                             val response = request("preload", anchor, target = index, focus = focus)
                             if (!response.has("path")) break
                             if (remaining <= 0 || loaded[index] == true) continue
-                            val file = PageSource(activity.contentResolver, response.getString("path"))
-                            val image = withContext(Dispatchers.IO) { decodeWithinBudget(file, remaining) } ?: continue
+                            val image = preloadDecode.withLock { decodePage(index, response, remaining) } ?: continue
                             if (loaded[index] != true && image.bitmap.allocationByteCount <= remaining) {
                                 remaining -= image.bitmap.allocationByteCount
-                                warm.put(index, image)
                             }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -214,11 +237,17 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                 snapshotFlow {
                     val current = if (paged) pager.settledPage else list.firstVisibleItemIndex
                     val offset = if (!paged) list.pageFraction() else if (current == restorePage) restoreFraction else 0f
-                    if (!restoring && loaded[current] == true) current to offset else null
+                    if (!restoring && displayed[current] == true) current to offset else null
                 }.collect { pos ->
                     if (pos != null) {
                         resumeFraction = pos.second
-                        runCatching { api.records("progress", gallery, pos.first, "fraction" to pos.second.toString()) }
+                        try {
+                            api.records("progress", gallery, pos.first, "fraction" to pos.second.toString())
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // A future displayed page can still save progress.
+                        }
                     }
                 }
             }
@@ -248,7 +277,12 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                     var failure by remember { mutableStateOf<LoadFailure?>(null) }
                     var attempt by remember { mutableIntStateOf(0) }
                     var loading by remember { mutableStateOf(false) }
-                    DisposableEffect(index,quality) { onDispose { loaded.remove(index) } }
+                    DisposableEffect(index, quality) {
+                        onDispose {
+                            loaded.remove(index)
+                            displayed.remove(index)
+                        }
+                    }
                     val current = page == index
                     var zoom by remember { mutableStateOf<ReaderZoom?>(null) }
                     val refresh=reloads[index]?:0
@@ -258,8 +292,7 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                             attempt++
                         } else if (refresh > 0 && bitmap != null) {
                             try {
-                                val file=PageSource(activity.contentResolver,request("reader",index,true).getString("path"))
-                                bitmap=withContext(Dispatchers.IO){decode(file)}
+                                bitmap = checkNotNull(decodePage(index, request("reader", index, true), refresh = true))
                                 zoom = null
                                 loaded[index]=true
                             } catch(e:CancellationException){throw e}
@@ -269,16 +302,14 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                     LaunchedEffect(attempt,current) {
                         if(bitmap!=null || failure!=null) return@LaunchedEffect
                         try {
-                            if (attempt == 0) warm.remove(index)?.let {
+                            if (attempt == 0) warm.get(index)?.let {
                                 bitmap = it
                                 loaded[index] = true
                                 return@LaunchedEffect
                             }
                             if (!current) delay(400)
-                            val file = PageSource(activity.contentResolver,request("reader",index,attempt>0).getString("path"))
-                            val bounds=withContext(Dispatchers.IO) { file.bounds() }
-                            ratios[index]=bounds.width.toFloat()/bounds.height.toFloat()
-                            bitmap = withContext(Dispatchers.IO) { decode(file) }
+                            val response = request("reader", index, attempt > 0)
+                            bitmap = checkNotNull(decodePage(index, response, refresh = attempt > 0))
                             loaded[index] = true
                         } catch(e:CancellationException) { throw e }
                         catch(e:Exception) {
@@ -300,18 +331,18 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                         val active=zoom ?: ReaderZoom(image,index,viewport,scale,origin)
                         zoom=if(active.apply(anchor,pan,factor)) active else null
                     }
-                    val ratio = if (image == null) ratios[index] ?: .72f else image.width.toFloat() / image.height
-                    if (image != null) SideEffect { ratios[index] = ratio }
+                    val ratio = ratios[index] ?: .72f
                     val frame = when{
                         paged->Modifier.fillMaxSize()
-                        vertical->Modifier.fillMaxWidth().aspectRatio(ratio/stripScale)
-                        else->Modifier.fillMaxHeight().aspectRatio(ratio*stripScale)
+                        vertical->Modifier.fillMaxWidth().height(contentWidth / ratio * stripScale)
+                        else->Modifier.fillMaxHeight().width(viewportHeight * ratio * stripScale + insets)
                     }
-                    val measureRestore = if (restoring && index == restorePage && image != null) {
-                        Modifier.onGloballyPositioned { measuredSize = if (vertical) it.size.height else it.size.width }
+                    val displayPage = if (image != null) Modifier.onGloballyPositioned {
+                        displayed[index] = true
+                        if (restoring && index == restorePage) measuredSize = if (vertical) it.size.height else it.size.width
                     } else Modifier
-                    Box(frame.then(measureRestore).clipToBounds().onSizeChanged {viewport=it}.then(
-                        if(zoom!=null) Modifier else (if(strip) Modifier else Modifier.readerPinch(image?:index,::zoomAt))
+                    Box(frame.then(displayPage).clipToBounds().onSizeChanged {viewport=it}.then(
+                        if(zoom!=null) Modifier else (if(strip) Modifier else if (display.pinch) Modifier.readerPinch((image ?: index) to viewport, ::zoomAt) else Modifier)
                         .pointerInput(image,viewport,display.doubleTap) {
                             detectTapGestures(onDoubleTap=if(display.doubleTap)({if(strip){stripScale=if(stripScale>1f)1f else 2f;panX=0f}else zoomAt(it,Offset.Zero,2f)})else null,onTap={ p ->
                                 val dir=if(mode==1) -1 else 1
@@ -322,7 +353,7 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                                 }
                             })
                         }),contentAlignment=Alignment.Center) {
-                        if(zoom!=null) ZoomedReaderPage(zoom!!.resized(viewport,true),Modifier.fillMaxSize(),{toggleMenu()},display.doubleTap){zoom=null}
+                        if(zoom!=null) ZoomedReaderPage(zoom!!.resized(viewport,true),Modifier.fillMaxSize(),{toggleMenu()},display.doubleTap, display.pinch){zoom=null}
                         else if(image!=null) Image(image.bitmap.asImageBitmap(),"正文第 ${index+1} 页",Modifier.fillMaxSize().then(inset).graphicsLayer { if(strip && vertical){scaleX=stripScale;translationX=panX} else if(strip){scaleY=stripScale;translationY=panX} },contentScale=if(strip) ContentScale.FillBounds else ContentScale.Fit)
                         else if (failure != null) {
                             val issue = requireNotNull(failure)
@@ -353,16 +384,21 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                     }
                 }
             }
-            val scrolling = if (BuildConfig.DEBUG && vertical && !paged) stripGesture.traceReaderScroll(list)
-                else stripGesture
+            val lastRatio = ratios[count - 1] ?: .72f
+            val trailing = if (vertical) (viewportHeight - contentWidth / lastRatio * stripScale).coerceAtLeast(0.dp)
+                else (width - (viewportHeight * lastRatio * stripScale + insets)).coerceAtLeast(0.dp)
+            val canvas = if (settings && canBlurBackdrop) Modifier.blur(24.dp) else Modifier
+            val scrolling = canvas.then(if (BuildConfig.DEBUG && vertical && !paged) stripGesture.traceReaderScroll(list)
+                else stripGesture)
             when {
-                paged && vertical -> VerticalPager(state = pager) { render(it) }
-                paged -> HorizontalPager(state = pager, reverseLayout = mode == 1) { render(it) }
+                paged && vertical -> VerticalPager(state = pager, modifier = canvas) { render(it) }
+                paged -> HorizontalPager(state = pager, modifier = canvas, reverseLayout = mode == 1) { render(it) }
                 vertical -> LazyColumn(
-                    state = list, modifier = scrolling,
+                    state = list, modifier = scrolling, contentPadding = PaddingValues(bottom = trailing),
                     overscrollEffect = if (edgeStretch) rememberOverscrollEffect() else null,
                 ) { items(count) { render(it) } }
-                else -> LazyRow(state = list, reverseLayout = mode == 1, modifier = scrolling) {
+                else -> LazyRow(state = list, reverseLayout = mode == 1, modifier = scrolling,
+                    contentPadding = if (mode == 1) PaddingValues(start = trailing) else PaddingValues(end = trailing)) {
                     items(count) { render(it) }
                 }
             }
@@ -385,7 +421,7 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
                 }
                 JasmineGlass(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
                     shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)) {
-                    Column(Modifier.fillMaxWidth().heightIn(max = viewportHeight.dp * .75f)
+                    Column(Modifier.fillMaxWidth().heightIn(max = viewportHeight * .75f)
                         .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
                         .padding(horizontal = 12.dp)) {
                         if (settings) {
@@ -435,23 +471,17 @@ internal fun Reader(api: Api, data: JSONObject, start: Int, fraction:Float, clos
     }
 }
 
-private fun decode(file: PageSource): ReaderPage = checkNotNull(decodeWithinBudget(file, null))
-
-private fun decodeWithinBudget(file: PageSource, budget: Int?): ReaderPage? {
-    val o=BitmapFactory.Options().apply { inJustDecodeBounds=true }
-    file.decode(o)
-    val width=o.outWidth
-    val height=o.outHeight
-    check(width > 0 && height > 0) { "无效图片尺寸" }
-    o.inSampleSize = 1
-    while (maxOf(height, width) / o.inSampleSize > 4096) o.inSampleSize *= 2
+private fun decodeWithinBudget(file: PageSource, bounds: Size, budget: Int?): ReaderPage? {
+    val width = bounds.width
+    val height = bounds.height
+    val options = BitmapFactory.Options().apply { inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888 }
+    options.inSampleSize = 1
+    while (maxOf(height, width) / options.inSampleSize > 4096) options.inSampleSize *= 2
     if (budget != null) {
-        // A large page is already on disk. Skip bitmap allocation without charging the other side.
-        val sample = o.inSampleSize.toLong()
+        val sample = options.inSampleSize.toLong()
         val w = (width + sample - 1) / sample
         val h = (height + sample - 1) / sample
         if (w * h * 4L > budget) return null
     }
-    o.inJustDecodeBounds=false
-    return ReaderPage(file,file.decode(o) ?: error("解码失败"),width,height)
+    return ReaderPage(file, file.decode(options) ?: error("解码失败"), width, height)
 }

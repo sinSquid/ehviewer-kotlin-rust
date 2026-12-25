@@ -76,7 +76,9 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
         retryMessage?.let(notice::dismiss)
         retryMessage = null
     }
-    fun fetch(more: Boolean = false, restorePosition: Boolean = false, refresh: Boolean = false) {
+    val siteFavorites = remember { mutableStateMapOf<String, Boolean>() }
+    fun fetch(more: Boolean = false, restorePosition: Boolean = false, refresh: Boolean = false,
+        restoredOffset: IntArray? = null) {
         val keep = refresh && entries.isNotEmpty()
         clearRetry()
         job?.cancel()
@@ -97,12 +99,19 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
                 while (true) {
                     if (!visited.add(url)) throw ApiError("pagination", "分页地址重复")
                     val data=api.call("list","channel" to channel,"rank" to rank,"url" to url,"block" to block(),*args.toTypedArray())
-                    val result=(previous+data.rows("items")).distinctBy { it.str("gid") }
+                    val incoming = data.rows("items").let { items ->
+                        if (channel != "favorites") items
+                        else items.filter { siteFavorites[it.str("url")] != false }.onEach { siteFavorites[it.str("url")] = true }
+                    }
+                    val result = (previous + incoming).distinctBy { it.str("gid") }
                     url=data.str("next")
                     if (result.size != previous.size || url.isBlank()) {
                         entries = result
                         next = url
                         if (keep && !restorePosition) state.requestScrollToItem(0)
+                        if (restoredOffset != null && result.isNotEmpty()) {
+                            state.requestScrollToItem(restoredOffset[0].coerceAtMost(result.lastIndex), restoredOffset[1])
+                        }
                         break
                     }
                 }
@@ -128,30 +137,40 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
             } finally { if (isActive) busy = false }
         }
     }
-    data class Source(val entries:List<JSONObject>,val next:String,val index:Int,val offset:Int,val params:Map<String,String>)
+    data class Source(val entries: List<JSONObject>, val next: String, val index: Int, val offset: Int,
+        val params: String, val failure: LoadFailure?, val loading: Boolean)
+    fun capture() = Source(entries, next, state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset, committed, failure, busy)
     val sources=remember { mutableMapOf<String,Source>() }
-    var beforeSearch by remember { mutableStateOf<Pair<String,String>?>(null) }
+    var beforeSearchChannel by rememberSaveable { mutableStateOf<String?>(null) }
+    var beforeSearchRank by rememberSaveable { mutableStateOf<String?>(null) }
+    var beforeSearch by remember { mutableStateOf<Source?>(null) }
+    var beforeSearchOffset by rememberSaveable { mutableStateOf<IntArray?>(null) }
     var remoteChanged by remember{mutableStateOf(false)}
     fun snapshot() {
-        sources[channel+rank.takeIf{channel=="top"}.orEmpty()]=Source(entries,next,state.firstVisibleItemIndex,state.firstVisibleItemScrollOffset,active)
+        sources[channel + rank.takeIf { channel == "top" }.orEmpty()] = capture()
     }
-    fun change(c:String,r:String=rank) {
+    fun change(c: String, r: String = rank, restore: Source? = null, position: IntArray? = null) {
         job?.cancel()
         clearRetry()
-        if(beforeSearch==null) snapshot()
-        beforeSearch=null
-        channel=c
-        rank=r
-        filters=false
-        val saved=sources[c+r.takeIf{c=="top"}.orEmpty()]
-        committed="{}"
-        if(saved==null || saved.entries.isEmpty()){fetch();return}
-        busy=false
-        failure=null
-        committed=JSONObject(saved.params).toString()
-        entries=saved.entries
-        next=saved.next
-        state.requestScrollToItem(saved.index,saved.offset)
+        if (beforeSearchChannel == null) snapshot()
+        beforeSearch = null
+        beforeSearchChannel = null
+        beforeSearchRank = null
+        beforeSearchOffset = null
+        channel = c
+        rank = r
+        filters = false
+        val saved = restore ?: sources[c + r.takeIf { c == "top" }.orEmpty()]
+        committed = saved?.params ?: "{}"
+        if (saved == null || (saved.entries.isEmpty() && saved.loading)) {
+            fetch(restorePosition = position != null, restoredOffset = position)
+            return
+        }
+        busy = false
+        failure = saved.failure
+        entries = saved.entries
+        next = saved.next
+        state.requestScrollToItem(saved.index, saved.offset)
     }
     var local by remember{mutableStateOf(setOf<String>())}
     LaunchedEffect(detail) {
@@ -159,15 +178,20 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
     }
     fun search() {
         if (searchValidation(fields) != null) { tab = MainTab.Discover; filters = true; return }
-        if(beforeSearch==null){
+        if (beforeSearchChannel == null) {
             snapshot()
-            beforeSearch=channel to rank
+            beforeSearch = capture()
+            beforeSearchChannel = channel
+            beforeSearchRank = rank
+            beforeSearchOffset = intArrayOf(state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset)
         }
         if(fields.containsKey("block") && fields["block"]!=block()){
             rules.edit().putString("block",fields["block"].orEmpty()).apply()
             sources.clear()
         }
-        val submitted=fields.toMap()-"block"
+        val submitted = fields.filter { (key, value) ->
+            key != "block" && value.isNotBlank() && (key != "exclude" || value != "0")
+        }
         committed=JSONObject(submitted).toString()
         filters = false
         channel=""
@@ -185,7 +209,19 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
         }
     }
     if (detail != null) {
-        Details(api, detail!!, origin, jump, jumpFraction, {sources.remove("favorites");remoteChanged=true}, {
+        Details(api, detail!!, origin, jump, jumpFraction, { siteFavorites[it] == true }, { book, favorite ->
+            siteFavorites[book] = favorite
+            sources.remove("favorites")
+            if (!favorite) {
+                if (channel == "favorites") entries = entries.filterNot { it.str("url") == book }
+                if (beforeSearchChannel == "favorites") {
+                    beforeSearch = beforeSearch?.let { saved ->
+                        saved.copy(entries = saved.entries.filterNot { it.str("url") == book })
+                    }
+                }
+            }
+            remoteChanged = true
+        }, {
             detail=null
             savedOrigin=null; jump=null
             clear()
@@ -209,28 +245,35 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
         shelfState.SaveableStateProvider(tab.name) { Shelf(api,shelfSnapshot,tab==MainTab.History,{q->fields.clear();q.keys().forEach{if(it!="block")fields[it]=q.str(it)};search()}) { r,p,offset -> savedOrigin=r.toString();jump=p;jumpFraction=offset;detail=r.str("url") } }
         return@Column
     }
-    JasmineModal(visible=filters,onDismissRequest={filters=false},
+    JasmineModal(visible=filters,onDismissRequest={filters=false;fields.clear()},
         layout=ModalLayout(width=ModalSize.Fraction(.90f),height=ModalSize.Fraction(.64f),
             maxWidth=null,maxHeight=null,viewport=ModalViewport.Window,keyboardOverlaysPanel=true),
         glass=ModalGlassStyle(fillOpacity=.55f)) {
         Column(Modifier.padding(start=jasmineGutter,top=16.dp,end=jasmineGutter).imePadding()) {
-            SearchInput(fields["query"].orEmpty(),{fields["query"]=it},::search)
-            Filters(api,fields,::search)
+            SearchInput(fields["query"].orEmpty(), { fields["query"] = it }, ::search,
+                canApply = fields.any { (key, value) -> key != "block" && value.isNotBlank() } || fields["block"] != block())
+            Filters(api,fields)
         }
     }
     run {
         val catalog=remember(state){CatalogState(state)}
-        catalog.items=remember(entries,local) { entries.map{ CatalogItem(it.getLong("gid"),it.str("title"),it.str("uploader"),it.str("url"),it.str("cover"),it.str("category"),it.str("rating"),it.str("page_count"),it.str("url") in local) } }
+        val remote = siteFavorites.toMap()
+        catalog.items = remember(entries, local, remote) {
+            entries.map {
+                val url = it.str("url")
+                CatalogItem(it.getLong("gid"), it.str("title"), it.str("uploader"), url, it.str("cover"),
+                    it.str("category"), it.str("rating"), it.str("page_count"), url in local, remote[url] == true)
+            }
+        }
         catalog.loading=busy
         catalog.failure=failure
         catalog.hasMore=next.isNotBlank()
         catalog.load={fetch(next.isNotBlank())}
         catalog.onBack = { change("", "11") }
         val query=active["query"].orEmpty().ifBlank {if(active.isEmpty()) "" else "组合筛选"}
-        CatalogScreen(catalog,api,4,channel,rank,query,::change,
+        CatalogScreen(catalog,api,4,channel,rank,query,{ c, r -> change(c, r) },
             ::editSearch,{
-                val source=beforeSearch
-                change(source?.first.orEmpty(),source?.second?:rank)
+                change(beforeSearchChannel.orEmpty(), beforeSearchRank ?: rank, beforeSearch, beforeSearchOffset)
             },{if (!busy) fetch(refresh=true)}){detail=it.url}
     }
     }
@@ -250,7 +293,7 @@ private fun searchValidation(fields: Map<String,String>): String? {
 }
 
 @Composable
-private fun Filters(api: Api, f: MutableMap<String,String>, search: ()->Unit) {
+private fun Filters(api: Api, f: MutableMap<String,String>) {
     val notice = LocalNotice.current
     var clearHistory by remember {mutableStateOf(false)}
     var kind by remember { mutableStateOf("history") }
@@ -286,11 +329,8 @@ private fun Filters(api: Api, f: MutableMap<String,String>, search: ()->Unit) {
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             suggestions.forEach { a -> TextButton({f["query"]=a.getString(1)}) {Text(a.getString(0)+" · "+a.getString(1))} }
         }
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
-            listOf("" to "全部语言","chinese" to "中文","japanese" to "日文","english" to "英文").forEach { (k,n) ->
-                JasmineTab(n,f["language"].orEmpty()==k,{f["language"]=k})
-            }
-        }
+        PreferenceSelect("语言", listOf("" to "全部语言", "chinese" to "中文", "japanese" to "日文", "english" to "英文"),
+            f["language"].orEmpty(), true, spacing = JasmineSelectSpacing.Compact) { f["language"] = it }
         Text("排除分类")
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             categories.forEach { (name, bit) ->
@@ -307,8 +347,7 @@ private fun Filters(api: Api, f: MutableMap<String,String>, search: ()->Unit) {
         searchValidation(f)?.let { Text(it, color=MaterialTheme.colorScheme.error, style=MaterialTheme.typography.bodySmall) }
         OutlinedTextField(f["block"].orEmpty(),{f["block"]=it},label={Text("屏蔽规则，每行一条，# 开头停用")},maxLines=5)
         Row(Modifier.horizontalScroll(rememberScrollState())) {
-            TextButton({ val b=f["block"].orEmpty(); f.clear(); f["block"]=b; search() }) { Text("重置") }
-            TextButton({search()}){Text("应用")}
+            TextButton({ val b=f["block"].orEmpty(); f.clear(); f["block"]=b }) { Text("重置") }
             TextButton({kind="history"}) {Text("历史")}
             TextButton({kind="quick"}) {Text("快捷搜索")}
             TextButton({

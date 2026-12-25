@@ -97,7 +97,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.*
 
 internal data class CatalogItem(val id:Long,val title:String,val author:String,val url:String,val cover:String,
-    val category:String,val rating:String,val pages:String,val favorite:Boolean) {
+    val category:String,val rating:String,val pages:String,val favorite:Boolean,val siteFavorite:Boolean) {
     val info get() = listOfNotNull(category.takeIf { it.isNotBlank() },rating.takeIf { it.isNotBlank() }?.let{"★ $it"},pages.takeIf { it.isNotBlank() }?.let{"$it 页"}).joinToString(" · ")
 }
 internal class CatalogState(val gridState: LazyGridState) {
@@ -344,7 +344,14 @@ internal fun CatalogGrid(
             ) {
                 BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(0.79f)) {
                     BookCover(item.cover, gateway, Modifier.matchParentSize(), fadeIn = true, size=IntSize(constraints.maxWidth,constraints.maxHeight))
-                    if(item.favorite) JasmineIcon(JasmineGlyph.StarFilled, Modifier.align(Alignment.TopEnd).padding(4.dp).size(18.dp),LocalJasmineColors.current.status.starred)
+                    if (item.favorite || item.siteFavorite) {
+                        Row(Modifier.align(Alignment.TopEnd).padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            if (item.siteFavorite) JasmineIcon(JasmineGlyph.FolderMove, Modifier.size(16.dp).semantics { contentDescription = "已加入站点收藏" },
+                                LocalActionIconColors.current.moveFavorite)
+                            if (item.favorite) JasmineIcon(JasmineGlyph.StarFilled, Modifier.size(16.dp).semantics { contentDescription = "已加入本地收藏" },
+                                LocalJasmineColors.current.status.starred)
+                        }
+                    }
                     if (openingAlbum == item.id && loadingHasWaited(150)) {
                         Box(Modifier.matchParentSize().background(FixedColors.black.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center) {
@@ -354,11 +361,19 @@ internal fun CatalogGrid(
                 }
                 Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 3.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(item.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                    val typography = MaterialTheme.typography
+                    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+                    Text(item.title, style = typography.labelLarge, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (item.author.isNotBlank()) Text(item.author, style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if(item.info.isNotEmpty()) Text(item.info,style=MaterialTheme.typography.labelSmall,maxLines=1,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    val category = listOf(item.category, item.author).filter(String::isNotBlank).joinToString(" · ")
+                    val rating = item.rating.toBigDecimalOrNull()
+                        ?.setScale(1, java.math.RoundingMode.HALF_UP)?.toPlainString()
+                    val counts = listOfNotNull(rating?.let { "★$it" },
+                        item.pages.takeIf(String::isNotBlank)?.let { "$it 页" }).joinToString(" ")
+                    Text(category, style = typography.labelSmall, color = secondary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(counts, style = typography.labelSmall, color = secondary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -384,13 +399,16 @@ internal fun CatalogGridSkeleton(
     columns: Int, modifier: Modifier, horizontal: Dp, top: Dp, bottom: Dp,
     description: String = "正在加载作品",
 ) {
-    val titleHeight = with(LocalDensity.current) { MaterialTheme.typography.labelLarge.lineHeight.toDp() }
+    val typography = MaterialTheme.typography
+    val (titleHeight, metaHeight) = with(LocalDensity.current) {
+        typography.labelLarge.lineHeight.toDp() to typography.labelSmall.lineHeight.toDp()
+    }
     JasmineLoadingSurface(description, modifier.fillMaxSize()
         .padding(start = horizontal, end = horizontal, top = top + 4.dp, bottom = bottom + 18.dp)) { brush ->
         val gap = 8.dp.toPx()
         val coverWidth = ((size.width - gap * (columns - 1)) / columns).coerceAtLeast(0f)
         val coverHeight = coverWidth / 0.79f
-        val rowHeight = coverHeight + (23.dp + titleHeight).toPx()
+        val rowHeight = coverHeight + (27.dp + titleHeight + metaHeight * 2).toPx()
         val titleTop = coverHeight + 6.dp.toPx() + (titleHeight.toPx() - 8.dp.toPx()) / 2
         clipRect {
             for (row in 0 until 4) {
@@ -400,6 +418,11 @@ internal fun CatalogGridSkeleton(
                     val x = column * (coverWidth + gap)
                     drawRoundRect(brush, Offset(x, y), Size(coverWidth, coverHeight), CornerRadius(CoverFormat.Grid.radius.toPx()))
                     drawRoundRect(brush, Offset(x, y + titleTop), Size(coverWidth * 0.64f, 8.dp.toPx()), CornerRadius(4.dp.toPx()))
+                    val metadataTop = coverHeight + (8.dp + titleHeight + (metaHeight - 6.dp) / 2).toPx()
+                    for (line in 0..1) {
+                        drawRoundRect(brush, Offset(x, y + metadataTop + line * (metaHeight + 2.dp).toPx()),
+                            Size(coverWidth * .4f, 6.dp.toPx()), CornerRadius(3.dp.toPx()))
+                    }
                 }
             }
         }

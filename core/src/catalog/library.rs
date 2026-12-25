@@ -168,14 +168,14 @@ fn mutate(v: &V) -> Db<V> {
                             .collect::<String>(),
                     )
                     .join(id.to_string());
-                tx.execute("INSERT INTO download(gallery_id,state,directory,total,detail,tree) VALUES(?,'queued',?,?,?,?) ON CONFLICT(gallery_id) DO UPDATE SET state='queued',done=0 WHERE download.state IN ('cancelled','failed','blocked','paused')",params![id,dir.to_string_lossy(),n,detail.to_string(),string(v,"tree")])?;
+                tx.execute("INSERT INTO download(gallery_id,state,directory,total,detail,tree) VALUES(?,'queued',?,?,?,?) ON CONFLICT(gallery_id) DO UPDATE SET state='queued' WHERE download.state IN ('cancelled','failed','blocked','login','limit','paused')",params![id,dir.to_string_lossy(),n,detail.to_string(),string(v,"tree")])?;
             }
             "pause" | "cancel" | "resume" | "repair" => {
                 tx.execute(
-                    "UPDATE download SET state=?1,done=CASE WHEN ?1=\x27queued\x27 THEN 0 ELSE done END WHERE gallery_id=?2 AND (
-                        (?3='pause' AND state='queued') OR
-                        (?3='cancel' AND state IN ('queued','paused','failed','blocked')) OR
-                        (?3='resume' AND state IN ('paused','cancelled','failed','blocked')) OR
+                    "UPDATE download SET state=?1,done=CASE WHEN ?3='repair' THEN 0 ELSE done END WHERE gallery_id=?2 AND (
+                        (?3='pause' AND state IN ('queued','running')) OR
+                        (?3='cancel' AND state IN ('queued','running','paused','failed','blocked','login','limit')) OR
+                        (?3='resume' AND state IN ('paused','cancelled','failed','blocked','login','limit')) OR
                         (?3='repair' AND state='complete'))",
                     params![
                         match action {
@@ -324,9 +324,13 @@ fn step(v: &V) -> R<V> {
     if super::pages::foreground_busy() {
         return Ok(json!({"idle":false,"state":"waiting"}));
     }
-    let db = open(v).map_err(|_| "storage")?;
-    let mut stmt=db.prepare("SELECT gallery_id,directory,detail,total,done,tree,gid FROM download JOIN gallery ON gallery.id=gallery_id WHERE state='queued' AND owner=? AND site=? ORDER BY position DESC,gallery_id LIMIT 1").map_err(|_|"storage")?;
-    let record = stmt.query_row(params![owner(v), string(v, "site")], |r| {
+    let mut db = open(v).map_err(|_| "storage")?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| "storage")?;
+    let record = tx.query_row(
+        "SELECT gallery_id,directory,detail,total,done,tree,gid FROM download JOIN gallery ON gallery.id=gallery_id
+         WHERE state IN ('queued','running') AND owner=? AND site=?
+         ORDER BY state='running' DESC, position DESC, gallery_id LIMIT 1",
+        params![owner(v), string(v, "site")], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -342,10 +346,12 @@ fn step(v: &V) -> R<V> {
         Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(json!({"idle":true})),
         _ => return Err("storage"),
     };
+    tx.execute("UPDATE download SET state='running' WHERE gallery_id=?", [id]).map_err(|_| "storage")?;
+    tx.commit().map_err(|_| "storage")?;
     let dir = PathBuf::from(dir);
     let external = !tree.is_empty();
     let mut i = done;
-    let mut staged = None;
+    let mut source = None;
     if i >= n || !external && i > 0 && !dir.join((i - 1).to_string()).is_file() {
         i = 0
     }
@@ -374,38 +380,45 @@ fn step(v: &V) -> R<V> {
         q["downloading"] = json!("yes");
         let result = read(&q, "reader")?;
         let src = string(&result, "path");
-        fs::create_dir_all(&dir).map_err(|_| "storage")?;
-        let tmp = dir.join("page.tmp");
         if !valid_image(Path::new(src)) {
             let _ = fs::remove_file(src);
             return Err("parse");
         }
-        if external {
-            staged = Some(src.to_owned());
-            return Ok(());
-        }
-        fs::copy(src, &tmp)
-            .and_then(|_| fs::rename(tmp, dir.join(i.to_string())))
-            .map_err(|_| "storage")?;
+        source = Some(src.to_owned());
         Ok(())
     };
-    let result = fetch();
-    if let Some(src) = staged {
-        return Ok(json!({"tree":tree,"id":id,"gid":gid,"index":i,"source":src}));
+    let mut result = fetch();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| "storage")?;
+    let still_running = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM download WHERE gallery_id=? AND state='running' AND done=?)",
+        params![id, done], |r| r.get::<_, bool>(0),
+    ).map_err(|_| "storage")?;
+    if !still_running {
+        return Ok(json!({"state":"waiting"}));
+    }
+    if let Some(src) = source {
+        if external {
+            return Ok(json!({"tree":tree,"id":id,"gid":gid,"index":i,"source":src}));
+        }
+        let tmp = dir.join("page.tmp");
+        result = fs::create_dir_all(&dir)
+            .and_then(|_| fs::copy(src, &tmp))
+            .and_then(|_| fs::rename(tmp, dir.join(i.to_string())))
+            .map_err(|_| "storage");
     }
     let completed = if result.is_ok() { (i + 1).min(n) } else { i };
     let status = match result {
-        Err("limit" | "denied" | "login") => "blocked",
+        Err("limit") => "limit",
+        Err("guest" | "login") => "login",
+        Err("denied") => "blocked",
         Err(_) => "failed",
         Ok(_) if completed == n => "complete",
-        _ => "queued",
+        _ => "running",
     };
-    db.execute(
-        "UPDATE download SET done=?,state=? WHERE gallery_id=? AND state='queued'",
-        params![completed, status, id],
-    )
-    .map_err(|_| "storage")?;
-    Ok(json!({"id":id,"idle":status=="blocked","state":status}))
+    tx.execute("UPDATE download SET done=?,state=? WHERE gallery_id=?", params![completed, status, id])
+        .map_err(|_| "storage")?;
+    tx.commit().map_err(|_| "storage")?;
+    Ok(json!({"id":id,"idle":matches!(status, "login" | "limit"),"state":status}))
 }
 
 fn acknowledge(v: &V) -> Db<V> {
@@ -418,7 +431,7 @@ fn acknowledge(v: &V) -> Db<V> {
         .as_u64()
         .ok_or(rusqlite::Error::InvalidQuery)? as usize;
     let failed = page["failed"] == true;
-    let changed=tx.execute("UPDATE download SET state=CASE WHEN ?1 THEN 'failed' WHEN done+1=total THEN 'complete' ELSE 'queued' END, done=done+(NOT ?1) WHERE gallery_id=?2 AND done=?3 AND state='queued' AND tree=?4 AND gallery_id IN(SELECT id FROM gallery WHERE owner=?5 AND site=?6)",params![failed,id,i,string(&page,"tree"),owner(v),string(v,"site")])?;
+    let changed=tx.execute("UPDATE download SET state=CASE WHEN ?1 THEN 'failed' WHEN done+1=total THEN 'complete' ELSE 'running' END, done=done+(NOT ?1) WHERE gallery_id=?2 AND done=?3 AND state='running' AND tree=?4 AND gallery_id IN(SELECT id FROM gallery WHERE owner=?5 AND site=?6)",params![failed,id,i,string(&page,"tree"),owner(v),string(v,"site")])?;
     if changed == 1 && !failed {
         save_document(&tx, id, i, &page)?;
     }
@@ -474,11 +487,15 @@ mod tests {
         result["uri"] = json!("content://test/0");
         result["digest"] = json!("digest");
         v["result"] = json!(result.to_string());
+        let db = open(&v).unwrap();
+        db.execute("UPDATE download SET state='running'", []).unwrap();
         v["action"] = json!("pause");
         mutate(&v).unwrap();
         assert_eq!(acknowledge(&v).unwrap()["accepted"], false);
         v["action"] = json!("resume");
         mutate(&v).unwrap();
+        assert_eq!(acknowledge(&v).unwrap()["accepted"], false);
+        db.execute("UPDATE download SET state='running'", []).unwrap();
         assert_eq!(acknowledge(&v).unwrap()["accepted"], true);
         assert_eq!(acknowledge(&v).unwrap()["accepted"], false);
         for action in ["cancel", "pause", "resume", "enqueue"] {

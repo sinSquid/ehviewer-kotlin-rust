@@ -88,7 +88,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import org.json.JSONObject
 @Composable
-internal fun AlbumOverview(g:JSONObject,api:Api,authors:List<GalleryTag>,saved:Int?,favorite:Boolean,canRead:Boolean,
+internal fun AlbumOverview(g:JSONObject,api:Api,authors:List<GalleryTag>,saved:Int?,favorite:Boolean,siteFavorite:Boolean,canRead:Boolean,
     localActionsEnabled:Boolean, read:(Int, Boolean)->Unit, search:(String)->Unit, remote:()->Unit, toggle:()->Unit, download:()->Unit) {
     val colors=MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(bottom=6.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
@@ -107,8 +107,11 @@ internal fun AlbumOverview(g:JSONObject,api:Api,authors:List<GalleryTag>,saved:I
 
                             }
                             if(authors.isNotEmpty()) AlbumSearchTerms(authors,"、",MaterialTheme.typography.bodyMedium,true,1){search(it)}
-                            Text("发布  "+g.str("Posted"),fontSize=12.sp,color=colors.onSurfaceVariant)
-                            Text(g.str("uploader"),Modifier.clickable{search("uploader:"+g.str("uploader"))},fontSize=12.sp,color=colors.primary)
+                            val posted = g.str("Posted")
+                            if (posted.isNotBlank()) Text("发布 $posted", fontSize = 12.sp, color = colors.onSurfaceVariant)
+                            val uploader = g.str("uploader")
+                            if (uploader.isNotBlank()) Text(uploader, Modifier.clickable { search("uploader:$uploader") },
+                                fontSize = 12.sp, color = colors.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -121,7 +124,9 @@ internal fun AlbumOverview(g:JSONObject,api:Api,authors:List<GalleryTag>,saved:I
                     AlbumActionIcon(JasmineGlyph.ReadBeginning,"从零开始",canRead,actionColors.read){read(0, false)}
                     AlbumActionIcon(JasmineGlyph.Play,"继续阅读",saved!=null,actionColors.continueRead){saved?.let { read(it, true) }}
                     Spacer(Modifier.weight(1f))
-                    AlbumActionIcon(JasmineGlyph.FolderMove,"站点收藏",api.session.isNotEmpty(),actionColors.moveFavorite,onClick=remote)
+                    AlbumActionIcon(JasmineGlyph.FolderMove,
+                        if (siteFavorite) "已加入站点收藏，管理收藏目录" else "站点收藏", api.session.isNotEmpty(),
+                        if (siteFavorite) actionColors.moveFavorite else colors.onSurfaceVariant, onClick = remote)
                     AlbumActionIcon(if(favorite) JasmineGlyph.StarFilled else JasmineGlyph.Star,
                         if(favorite)"取消收藏" else "收藏",localActionsEnabled,
                         if(favorite)LocalJasmineColors.current.status.starred else colors.onSurfaceVariant,onClick=toggle)

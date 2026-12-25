@@ -102,19 +102,34 @@ internal fun Shelf(api:Api, snapshot:ShelfSnapshot, history:Boolean, replay:(JSO
             }
         }
     }
-    fun batchAction(op:String, batch:List<JSONObject>){
+    suspend fun applyBatch(op: String, ids: Set<Long>) = snapshot.updates.withLock {
+        val items = snapshot.rows.orEmpty().filter {
+            it.getLong("id") in ids && (history || canDownload(op, it.str("state")))
+        }
+        var resumed = false
+        try {
+            for (item in items) {
+                snapshot.rows = api.records(op, item)
+                if (op == "resume") resumed = true
+            }
+            selected = emptySet()
+        } finally {
+            if (resumed) schedule(ctx, api.site)
+        }
+    }
+    fun batchAction(op: String, batch: List<JSONObject>) {
         scope.launch {
             try {
-                batch.forEach { api.records(op,it) }
-                if(op=="resume") schedule(ctx,api.site)
-                selected=emptySet()
-            } catch(e:CancellationException) {throw e}
-            catch(_:Exception) {notice.show("部分操作未完成，请检查任务状态",ToastTone.Failure)}
-            finally { if (isActive) refresh() }
+                applyBatch(op, batch.map { it.getLong("id") }.toSet())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                notice.show("部分操作未完成，请检查任务状态", ToastTone.Failure)
+            }
         }
     }
     LaunchedEffect(Unit) { refresh() }
-    val polling = !history && records.any { it.str("state") == "queued" }
+    val polling = !history && records.any { canDownload("pause", it.str("state")) }
     LaunchedEffect(polling, failed) {
         while (polling && !failed) {
             delay(1500)
@@ -123,27 +138,16 @@ internal fun Shelf(api:Api, snapshot:ShelfSnapshot, history:Boolean, replay:(JSO
     }
     val tabs=if(history) listOf("阅读","书签","搜索") else listOf("收藏","离线书架")
     val downloads=!history && section==1
-    fun allowed(op:String,state:String)=when(op){
-        "pause" -> state=="queued"
-        "resume" -> state in setOf("paused","cancelled","blocked","failed")
-        "cancel" -> state in setOf("paused","queued","blocked","failed")
-        "repair" -> state=="complete"
-        else -> true
-    }
     var showSearch by rememberSaveable {mutableStateOf(false)}
     var showQueue by remember {mutableStateOf(false)}
     var status by rememberSaveable {mutableStateOf("全部")}
     var reading by rememberSaveable {mutableStateOf("阅读状态")}
     var sort by rememberSaveable {mutableStateOf("默认排序")}
     if(showQueue){
-        suspend fun applyTask(op:String,ids:List<Long>){
-            records.filter{it.getLong("id") in ids}.forEach{api.records(op,it)}
-            if(op=="resume") schedule(ctx,api.site)
-            refresh()
-        }
-        DownloadQueue(records.filter{it.str("state") !in setOf("","cancelled","complete")}.map{
-            DownloadEntry(it.getLong("id"),it.str("title"),if(it.str("state")=="blocked") "account" else it.str("state"),it.optInt("total"),it.optInt("done"))
-        },{showQueue=false},{applyTask("pause",it)},{applyTask("resume",it)},{applyTask("cancel",it)})
+        DownloadQueue(records.filter { it.str("state") !in setOf("", "cancelled", "complete") }.map {
+            DownloadEntry(it.getLong("id"), it.str("title"), it.str("state"), it.optInt("total"), it.optInt("done"))
+        }, { showQueue = false }, { applyBatch("pause", it.toSet()) },
+            { applyBatch("resume", it.toSet()) }, { applyBatch("cancel", it.toSet()) })
     }
     val rows=records.filter {
         when {
@@ -242,9 +246,9 @@ internal fun Shelf(api:Api, snapshot:ShelfSnapshot, history:Boolean, replay:(JSO
         if(downloads && selected.isNotEmpty()) Row {
             listOf("pause" to "暂停","resume" to "恢复","cancel" to "取消任务","forget" to "移除").forEach{(op,label)->
                 TextButton({
-                    val batch=rows.filter{it.optLong("id") in selected && allowed(op,it.str("state"))}
+                    val batch=rows.filter{it.optLong("id") in selected && canDownload(op,it.str("state"))}
                     if(op in setOf("cancel","forget")) pending=op to batch else batchAction(op,batch)
-                },enabled=rows.any{it.optLong("id") in selected && allowed(op,it.str("state"))}){Text(label)}
+                },enabled=rows.any{it.optLong("id") in selected && canDownload(op,it.str("state"))}){Text(label)}
             }
         }
         if (failed && snapshot.rows != null) {
@@ -268,7 +272,7 @@ internal fun Shelf(api:Api, snapshot:ShelfSnapshot, history:Boolean, replay:(JSO
                     val day=date.format(java.util.Date(r.optLong("time")))
                     val previous=rows.getOrNull(index-1)
                     if(previous==null||date.format(java.util.Date(previous.optLong("time")))!=day)Text(day,Modifier.padding(vertical=6.dp),style=MaterialTheme.typography.labelSmall)
-                    HistoryRow(true,"删除阅读进度",{refresh("reset",r)}) {
+                    HistoryRow(true, "删除《${r.str("title")}》的阅读进度", { pending = "reset" to listOf(r) }) {
                         if(managing)Checkbox(id in selected,{selected=if(it)selected+id else selected-id})
                         Box(Modifier.width(48.dp).height(51.dp).clickable{open(r,null,0f)}) {
                             BookCover(if(r.str("state").isNotEmpty()) "local:${id}:0" else r.str("cover"),api,format=CoverFormat.Small)
@@ -285,15 +289,13 @@ internal fun Shelf(api:Api, snapshot:ShelfSnapshot, history:Boolean, replay:(JSO
                     .padding(vertical=4.dp),verticalAlignment=Alignment.CenterVertically) {
                     BookCover(if(r.str("state").isNotEmpty()) "local:${id}:0" else r.str("cover"),api,format=CoverFormat.Small)
                     Spacer(Modifier.width(8.dp))
-                    if(downloads) Checkbox(id in selected,{selected=if(it)selected+id else selected-id})
+                    if (downloads && r.str("state") != "complete") Checkbox(id in selected, { selected = if (it) selected + id else selected - id })
                     Column(Modifier.weight(1f)) {
                         HistoryTitle(r.str("title"),Modifier.fillMaxWidth())
                         if(downloads) {
-                            val state=when(r.str("state")){
-                                "queued"->"下载中";"paused"->"已暂停";"complete"->"已完成";"cancelled"->"已取消"
-                                "blocked"->"站点受限";else->"下载失败"
-                            }
-                            Text("${r.str("group")}  $state  ${r.str("done")} / ${r.str("total")}",style=MaterialTheme.typography.bodySmall)
+                            val state = downloadLabel(r.str("state"))
+                            Text(listOf(r.str("group"), state, "${r.str("done")} / ${r.str("total")} 页")
+                                .filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
                         }
                         
                         if(mark)Row(Modifier.horizontalScroll(rememberScrollState())){
@@ -307,7 +309,7 @@ internal fun Shelf(api:Api, snapshot:ShelfSnapshot, history:Boolean, replay:(JSO
                         var expanded by remember{mutableStateOf(false)}
                         ShelfIconButton(JasmineGlyph.FolderManage,"管理下载"){expanded=true}
                         DropdownMenu(expanded && !LocalBackgroundShield.current,{expanded=false}){
-                            listOf("repair" to "校验并修复","resume" to "恢复或重试","pause" to "暂停","cancel" to "取消下载","pin" to "置顶","group" to "移动分组","rename_group" to "重命名或解散分组","promote_group" to "分组置顶","forget" to "仅移除记录","delete" to "删除文件").filter{allowed(it.first,r.str("state"))}.forEach{(op,t)->
+                            listOf("repair" to "校验并修复","resume" to "恢复或重试","pause" to "暂停","cancel" to "取消下载","pin" to "置顶","group" to "移动分组","rename_group" to "重命名或解散分组","promote_group" to "分组置顶","forget" to "仅移除记录","delete" to "删除文件").filter{canDownload(it.first,r.str("state"))}.forEach{(op,t)->
                                 DropdownMenuItem({Text(t)},onClick={expanded=false;when(op){
                                     "group","rename_group"->{rename=op=="rename_group";group=r.str("group");if(rename&&group.isBlank())notice.show("当前未分组") else edit=r}
                                     "delete"->confirm=op to r
@@ -324,17 +326,25 @@ internal fun Shelf(api:Api, snapshot:ShelfSnapshot, history:Boolean, replay:(JSO
         }
     }
     pending?.let { (op,batch) ->
-        val target=if(batch.size==1)"《${batch.first().str("title")}》" else "选中的 ${batch.size} 项"
+        val target = batch.joinToString("、") { "《${it.str("title")}》" }
         val action=when(op){"cancel"->"取消下载";"forget"->"移除记录";else->"删除历史"}
-        ConfirmAction("确认$action？","$target\n保留已下载文件。",action,{pending=null}){
+        val impact = when (op) {
+            "cancel" -> "停止所选下载任务，保留已下载文件。"
+            "forget" -> "移除所选下载记录，保留已下载文件。"
+            else -> "删除所选阅读进度，保留书签与下载。"
+        }
+        ConfirmAction("确认$action？", "$target\n$impact", action, { pending = null }){
             pending=null
             batchAction(op,batch)
         }
     }
     confirm?.let{(op,r)->
         val clear=op=="clear"
+        val historyRows = records.filter { !it.isNull("page") }
+        val sample = historyRows.take(3).joinToString("、") { "《${it.str("title")}》" }
+        val affected = if (historyRows.size > 3) "$sample 等 ${historyRows.size} 部作品" else sample
         ConfirmAction(if(clear)"清空阅读历史？" else "删除整本画廊？",
-            if(clear)"清空当前账号在本站的阅读记录，保留书签与下载。" else "将删除《${r.str("title")}》的下载记录及整本离线文件。",
+            if(clear)"$affected\n清空当前账号在本站的全部阅读进度，保留书签与下载。" else "将删除《${r.str("title")}》的下载记录及整本离线文件。",
             if(clear)"确认清空" else "确认删除",{confirm=null}){confirm=null; refresh(op,r)}
     }
     edit?.let{r->ActionDialog({edit=null},title=if(rename)"重命名分组，留空解散" else "移动到分组",text={OutlinedTextField(group,{group=it})},

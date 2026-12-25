@@ -2,7 +2,7 @@ use super::*;
 use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 static KEYS: LazyLock<Mutex<HashMap<u64, String>>> = LazyLock::new(Default::default);
@@ -348,16 +348,20 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
     };
     if !original && v["downloading"] != "yes" {
         if let Some(file) = super::library::offline(v, gid, target) {
-            return Ok(json!({"path":file}));
+            if file.to_string_lossy().starts_with("content://") {
+                return Ok(json!({"path":file,"cacheHit":true}));
+            }
+            return cached_page(&file).map_err(|_| "missing");
         }
     }
     if v["offline"] == "true" {
         return Err("missing");
     }
     let path = at(target);
-    let result = || json!({"path":path});
     if path.is_file() && v["retry"] != "yes" {
-        return Ok(result());
+        if let Ok(result) = cached_page(&path) {
+            return Ok(result);
+        }
     }
     if base == EX && cookie.is_empty() {
         return Err("guest");
@@ -384,7 +388,9 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
     let output = flight
         .get_or_init(|| {
             if path.is_file() && v["retry"] != "yes" {
-                return Ok(result());
+                if let Ok(result) = cached_page(&path) {
+                    return Ok(result);
+                }
             }
             let mut reload = RETRY_KEYS.lock().unwrap().remove(&(book, target));
             for fresh in [false, true] {
@@ -411,6 +417,11 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
                 }
                 match download(base, cookie, page.as_str(), &url) {
                     Ok(bytes) => {
+                        let result = page_result(
+                            &path,
+                            image::ImageReader::new(std::io::Cursor::new(&bytes)),
+                            false,
+                        )?;
                         fs::create_dir_all(&dir).map_err(|_| "storage")?;
                         let tmp = path.with_extension("part");
                         fs::write(&tmp, bytes)
@@ -419,7 +430,7 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
                         if v["downloading"] != "yes" {
                             let _ = super::library::run(v, "cache");
                         }
-                        return Ok(result());
+                        return Ok(result);
                     }
                     Err(
                         e @ ("expired" | "network" | "timeout" | "image_connect" | "image_server"),
@@ -453,9 +464,36 @@ pub(super) fn request(v: &V, op: &str, base: &str, cookie: &str) -> R<V> {
     output
 }
 
+fn cached_page(path: &Path) -> R<V> {
+    page_result(path, image::ImageReader::open(path).map_err(|_| "storage")?, true)
+}
+
+fn page_result(
+    path: &Path,
+    reader: image::ImageReader<impl std::io::BufRead + std::io::Seek>,
+    hit: bool,
+) -> R<V> {
+    let reader = reader.with_guessed_format().map_err(|_| "storage")?;
+    match reader.into_dimensions() {
+        Ok((width, height)) => Ok(json!({"path":path,"width":width,"height":height,"cacheHit":hit})),
+        // Android can recognize additional formats. Let it read those headers.
+        Err(image::ImageError::Unsupported(_)) => Ok(json!({"path":path,"cacheHit":hit})),
+        Err(_) => Err("parse"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reports_dimensions_for_cached_pages_without_an_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("0");
+        image::RgbImage::new(17, 39).save_with_format(&path, image::ImageFormat::Png).unwrap();
+        assert_eq!(cached_page(&path).unwrap(), json!({
+            "path":path,"width":17,"height":39,"cacheHit":true
+        }));
+    }
     #[test]
     fn focus_ignores_stale_stop_and_start() {
         let mut focus = ReaderFocus::default();
@@ -523,6 +561,11 @@ mod tests {
         let file = request(&v, "reader", EH, "").unwrap();
         assert!(std::path::Path::new(string(&file, "path")).is_file());
         v["previews"] = V::Null;
-        assert_eq!(request(&v, "reader", EH, "").unwrap(), file);
+        assert_eq!(file["cacheHit"], false);
+        let cached = request(&v, "reader", EH, "").unwrap();
+        assert_eq!(cached["cacheHit"], true);
+        for key in ["path", "width", "height"] {
+            assert_eq!(cached[key], file[key]);
+        }
     }
 }

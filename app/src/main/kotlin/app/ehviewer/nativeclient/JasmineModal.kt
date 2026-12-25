@@ -350,7 +350,7 @@ private fun JasmineModalSurface(
     )
     JasmineGlass(
         modifier, shape, dialog = true,
-        tint = glass.tint ?: MaterialTheme.colorScheme.surface,
+        tint = glass.tint ?: LocalJasmineColors.current.glass.panel,
         gradientEnd = glass.gradientEnd,
         fillOpacity = glass.fillOpacity?.coerceIn(0f, 1f),
     ) {

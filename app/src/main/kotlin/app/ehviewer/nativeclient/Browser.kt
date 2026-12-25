@@ -30,6 +30,7 @@ internal class ApiError(val code:String, message:String): Exception(message)
 
 internal class Api(val site: String, val session: String, val db: String, private val resolver:ContentResolver?=null) {
     val storageScope = "$site-"+session.substringBefore(";").substringAfter("=").ifEmpty{"guest"}
+    val siteFavorites = SiteFavorites { book, category -> call("remote", "book" to book, "category" to category) }
     private val covers = object: android.util.LruCache<String,android.graphics.Bitmap>(24*1024*1024) {
         override fun sizeOf(key:String,value:android.graphics.Bitmap)=value.allocationByteCount
     }
@@ -168,8 +169,8 @@ internal fun Browser(link: String?) {
         session = stored
     }
     if (session == null) { JasminePageLoading(); return }
-    val api = remember(session,site) { Api(site,session!!,db,context.contentResolver) }
     var sessionVersion by rememberSaveable { mutableIntStateOf(0) }
+    val api = remember(session, site, sessionVersion) { Api(site, session!!, db, context.contentResolver) }
     var confirmLogout by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     fun replace(value: String) {

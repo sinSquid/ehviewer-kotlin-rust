@@ -9,7 +9,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.Placeable
@@ -42,8 +41,7 @@ internal fun groupTags(values: List<String>): Map<String, List<GalleryTag>> {
 private const val collapsedRows = 5
 
 @Composable
-internal fun GalleryTags(book: String, groups: Map<String, List<GalleryTag>>, search: (String) -> Unit) {
-    var expanded by rememberSaveable(book) { mutableStateOf(false) }
+internal fun GalleryTags(groups: Map<String, List<GalleryTag>>, expanded: Boolean, expand: (Boolean) -> Unit, search: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val fills = listOf(colors.primaryContainer, colors.secondaryContainer, colors.tertiaryContainer)
     // Measure the chips at the actual screen width and font scale, sharing one row budget.
@@ -99,7 +97,7 @@ internal fun GalleryTags(book: String, groups: Map<String, List<GalleryTag>>, se
         var bottom = y + height
         if (rows > collapsedRows) {
             val toggle = subcompose("toggle") {
-                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "展开") }
+                TextButton(onClick = { expand(!expanded) }) { Text(if (expanded) "收起" else "展开") }
             }.single().measure(Constraints(maxWidth = width))
             positions.add(Triple(toggle, (width - toggle.width) / 2, bottom))
             bottom += toggle.height

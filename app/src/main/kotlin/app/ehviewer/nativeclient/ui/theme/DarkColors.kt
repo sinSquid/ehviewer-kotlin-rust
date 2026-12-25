@@ -7,14 +7,14 @@ import androidx.compose.ui.graphics.Color
 private val night = darkColorScheme(
     primary = Color(0xFFAAC8E8), onPrimary = Color(0xFF142D46),
     primaryContainer = Color(0xFF20364C), onPrimaryContainer = Color(0xFFEAF0FF),
-    secondary = Color(0xFFAAB9D2), secondaryContainer = Color(0xFF243449),
+    secondary = Color(0xFFBECCE4), secondaryContainer = Color(0xFF243449),
     onSecondaryContainer = Color(0xFFDCE7FA),
     background = Color(0xFF0B1220), onBackground = Color(0xFFEAF0FF),
     surface = Color(0xFF142035), onSurface = Color(0xFFEAF0FF),
-    surfaceVariant = Color(0xFF25354D), onSurfaceVariant = Color(0xFFAAB9D2),
+    surfaceVariant = Color(0xFF25354D), onSurfaceVariant = Color(0xFFBECCE4),
     surfaceContainerLowest = Color(0xFF0E1728), surfaceContainerLow = Color(0xFF111B2C),
-    surfaceContainer = Color(0xFF172338), surfaceContainerHigh = Color(0xFF1C2A40),
-    surfaceContainerHighest = Color(0xFF25354D), outline = Color(0xFF8799B6),
+    surfaceContainer = Color(0xFF1A283F), surfaceContainerHigh = Color(0xFF263650),
+    surfaceContainerHighest = Color(0xFF30435F), outline = Color(0xFF8799B6),
     outlineVariant = Color(0xFF344761),
 )
 
@@ -51,7 +51,7 @@ internal val darkColors = JasmineColors(
         likes = Color(0xFFFFA29B), photos = Color(0xFF80CFC0),
     ),
     glass = GlassColors(
-        panel = night.surfaceContainerHigh, highlight = night.outlineVariant,
+        panel = night.surfaceContainer, highlight = night.outline,
         dialogAlpha = 0.88f, scrimAlpha = 0.24f, headerAlpha = 0.80f,
         field = Color.White.copy(alpha = 0.06f), focusAlpha = 0.70f, borderAlpha = 0.16f,
         selectionAlpha = 0.26f, handleStyle = R.style.SearchHandlesDark,

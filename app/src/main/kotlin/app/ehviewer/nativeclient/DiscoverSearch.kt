@@ -116,7 +116,7 @@ private fun SearchSubmitButton(enabled: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-internal fun SearchInput(value: String, onValueChange: (String) -> Unit, onSubmit: () -> Unit) {
+internal fun SearchInput(value: String, onValueChange: (String) -> Unit, onSubmit: () -> Unit, canApply: Boolean = value.isNotBlank()) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(12.dp)
@@ -183,7 +183,7 @@ internal fun SearchInput(value: String, onValueChange: (String) -> Unit, onSubmi
             },
             enabled = true, singleLine = true, visualTransformation = VisualTransformation.None,
             interactionSource = interaction, label = { Text("搜作品名或标签") },
-            trailingIcon = { SearchSubmitButton(enabled = value.isNotBlank(), onClick = onSubmit) },
+            trailingIcon = { SearchSubmitButton(enabled = canApply, onClick = onSubmit) },
             colors = fieldColors,
             contentPadding = PaddingValues(start = 12.dp, end = 6.dp),
             container = {
