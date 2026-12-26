@@ -49,6 +49,27 @@ internal class PageSource(private val resolver: android.content.ContentResolver,
 }
 private fun InputStream.checksum()=Base64.encodeToString(digest(),Base64.NO_WRAP)
 
+internal suspend fun auditOffline(ctx: Context, api: Api, data: JSONObject, first: Int, count: Int) =
+    withContext(Dispatchers.IO) {
+        val tree = data.str("tree")
+        val docs = if (tree.isBlank()) emptyMap() else {
+            val root = DocumentFile.fromTreeUri(ctx, Uri.parse(tree))
+            if (root?.canRead() != true) throw java.io.IOException("目录授权不可用")
+            api.records("documents", data.getJSONObject("gallery")).associateBy { it.getInt("index") }
+        }
+        for (offset in 0 until count) {
+            kotlinx.coroutines.delay(if (offset == 0) 1L else 150L)
+            val index = (first + offset) % count
+            val uri = docs[index]?.str("uri").orEmpty()
+            val digest = if (uri.isBlank()) "" else try {
+                PageSource(ctx.contentResolver, uri).inputStream().use { it.checksum() }
+            } catch (_: java.io.IOException) { "" }
+            val result = api.call("audit_page", "id" to data.str("downloadId"), "index" to index.toString(),
+                "uri" to uri, "digest" to digest)
+            if (result.optBoolean("changed")) break
+        }
+    }
+
 private fun storePage(ctx:Context,tree:Uri,name:String,index:Int,source:PageSource):JSONObject {
     val root=requireNotNull(DocumentFile.fromTreeUri(ctx,tree))
     check(root.canWrite() && root.canRead())
@@ -71,7 +92,7 @@ private fun storePage(ctx:Context,tree:Uri,name:String,index:Int,source:PageSour
 
 private fun folder(api:Api,row:JSONObject)="EHViewer-${api.site}-${row.getLong("gid")}-${row.getLong("id")}"
 
-internal suspend fun externalStep(ctx:Context,api:Api,step:JSONObject)=withContext(Dispatchers.IO){
+internal suspend fun externalStep(ctx:Context,api:Api,step:JSONObject,lease: Pair<String,String>)=withContext(Dispatchers.IO){
     transfer.withLock {
         val tree=Uri.parse(step.getString("tree"))
         val index=step.getInt("index")
@@ -82,7 +103,7 @@ internal suspend fun externalStep(ctx:Context,api:Api,step:JSONObject)=withConte
                 val ok=runCatching { PageSource(ctx.contentResolver,uri).inputStream().checksum()==step.getString("digest") }.getOrDefault(false)
                 if(!ok){
                     check(DocumentFile.fromTreeUri(ctx,tree)?.canWrite()==true)
-                    val retry=api.call("step","repair" to "${step.getLong("id")}/$index")
+                    val retry=api.call("step",lease,"repair" to "${step.getLong("id")}/$index")
                     if(retry.str("id")!=step.str("id")||retry.str("index")!=index.toString()||retry.str("source").isEmpty())return@withLock
                     source=retry.getString("source")
                 }

@@ -1,8 +1,10 @@
 mod auth;
+mod image_cache;
 mod library;
+mod network;
 mod pages;
 mod tags;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use network::client;
 use reqwest::{
     Url,
     blocking::{Client, Response},
@@ -21,39 +23,26 @@ type R<T> = Result<T, &'static str>;
 const EH: &str = "https://e-hentai.org/";
 const EX: &str = "https://exhentai.org/";
 const FORUM: &str = "https://forums.e-hentai.org/index.php?act=Login&CODE=0";
-static HTTP: LazyLock<Mutex<Client>> = LazyLock::new(|| {
-    Mutex::new({
-        Client::builder()
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(18))
-        .connect_timeout(Duration::from_secs(7))
-        .user_agent(
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
-        )
-        .build()
-        .unwrap()
-    })
-});
-fn client() -> Client {
-    HTTP.lock().unwrap().clone()
-}
-
 fn checked(res: reqwest::Result<Response>) -> R<Response> {
-    let r = res.map_err(|e| if e.is_timeout() { "timeout" } else { "network" })?;
-    match r.status().as_u16() {
-        200 => Ok(r),
+    let r = res.map_err(network::classify)?;
+    check_status(r.status().as_u16())?;
+    Ok(r)
+}
+fn check_status(status: u16) -> R<()> {
+    match status {
+        200 => Ok(()),
         401 => Err("login"),
         403 => Err("denied"),
         404 | 410 => Err("removed"),
         429 | 509 => Err("limit"),
-        _ => Err("network"),
+        _ => Err("http"),
     }
 }
 fn body(r: Response) -> R<Vec<u8>> {
     let mut b = Vec::new();
     r.take(8_388_609)
         .read_to_end(&mut b)
-        .map_err(|_| "network")?;
+        .map_err(|_| "transfer")?;
     if b.len() > 8_388_608 {
         return Err("parse");
     }
@@ -62,6 +51,14 @@ fn body(r: Response) -> R<Vec<u8>> {
 fn string<'a>(v: &'a V, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
+// Repeat only an explicit rejection of the read-only EH identity check.
+fn confirm_session(mut check: impl FnMut() -> R<V>) -> R<V> {
+    match check() {
+        Err("login") => check(),
+        other => other,
+    }
+}
+
 fn validate_home(html: &str) -> R<V> {
     let doc = Html::parse_document(html);
     if doc.select(&sel(".homebox")).next().is_some() {
@@ -452,21 +449,18 @@ fn searches(v: &V) -> rusqlite::Result<V> {
 
 fn read(v: &V, op: &str) -> R<V> {
     let base = if v["site"] == "ex" { EX } else { EH };
-    if matches!(op, "step" | "ack" | "cache" | "library") {
+    if op == "promote_page" { return image_cache::promote(v); }
+    if op == "release_image" {
+        return image_cache::manage(v, true);
+    }
+    if matches!(op, "step" | "ack" | "cache" | "library" | "queue_pending" | "audit_page") {
         return library::run(v, op);
     }
+    if op == "diagnose" {
+        return network::diagnose(base);
+    }
     if op == "network" {
-        let mut builder=Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(string(v,"timeout").parse::<u64>().unwrap_or(18).clamp(5,90))).connect_timeout(Duration::from_secs(7)).user_agent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36");
-        let proxy = string(v, "proxy");
-        if !proxy.is_empty() {
-            let u = Url::parse(proxy).map_err(|_| "network")?;
-            if !u.username().is_empty() || u.password().is_some() {
-                return Err("network");
-            }
-            builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|_| "network")?);
-        }
-        *HTTP.lock().unwrap() = builder.build().map_err(|_| "network")?;
-        return Ok(json!({}));
+        return network::configure(v);
     }
     let raw = string(v, "session");
     let cookie = if raw.is_empty() {
@@ -476,65 +470,9 @@ fn read(v: &V, op: &str) -> R<V> {
     };
     if matches!(
         op,
-        "preview_batch" | "reader" | "focus" | "preload" | "quota" | "stop"
+        "preview_batch" | "reader" | "focus" | "preload" | "quota" | "stop" | "page_status" | "retry_page"
     ) {
         return pages::request(v, op, base, &cookie);
-    }
-    if op == "remote" {
-        if cookie.is_empty() {
-            return Err("guest");
-        }
-        let g = gallery(string(v, "book"), base).ok_or("invalid_link")?;
-        let url = format!(
-            "{base}gallerypopups.php?gid={}&t={}&act=addfav",
-            g["gid"],
-            string(&g, "token")
-        );
-        let get = || checked(client().get(&url).header("Cookie", &cookie).send()).and_then(body);
-        let first = get()?;
-        let text = String::from_utf8_lossy(&first);
-        let doc = Html::parse_document(&text);
-        let cat = string(v, "category");
-        let note = field(doc.root_element(), "textarea").unwrap_or_default();
-        if !cat.is_empty() {
-            if !text.contains("favcat")
-                || !(cat == "favdel" || cat.parse::<u8>().is_ok_and(|i| i < 10))
-            {
-                return Err("parse");
-            }
-            checked(
-                client()
-                    .post(&url)
-                    .header("Cookie", &cookie)
-                    .header("Referer", &url)
-                    .form(&[
-                        ("favcat", cat),
-                        ("favnote", note.as_str()),
-                        ("submit", "Apply Changes"),
-                        ("update", "1"),
-                    ])
-                    .send(),
-            )?;
-            let mut refresh = v.clone();
-            refresh["category"] = json!("");
-            let confirmed = read(&refresh, op)?;
-            let actual = string(&confirmed, "current");
-            if (cat == "favdel" && !actual.is_empty() && actual != "favdel")
-                || (cat != "favdel" && actual != cat)
-            {
-                return Err("favorite_conflict");
-            }
-            return Ok(confirmed);
-        }
-        if !text.contains("favcat") {
-            return Err("unverified");
-        }
-        let names: Vec<_> = doc.select(&sel(".fp,.favname")).map(txt).collect();
-        let current = doc
-            .select(&sel("input[name=favcat][checked]"))
-            .next()
-            .and_then(|e| e.attr("value"));
-        return Ok(json!({"names":names,"current":current}));
     }
     if op == "searches" {
         return searches(v).map_err(|_| "storage");
@@ -574,19 +512,7 @@ fn read(v: &V, op: &str) -> R<V> {
         {
             return Err("invalid_link");
         }
-        let mut req = client().get(u.clone()).header("Referer", base);
-        if u.as_str().starts_with(base) {
-            req = req.header("Cookie", cookie)
-        }
-        let r = checked(req.send())?;
-        if !r
-            .headers()
-            .get("content-type")
-            .is_some_and(|h| h.as_bytes().starts_with(b"image/"))
-        {
-            return Err("parse");
-        }
-        return Ok(json!({"bytes":STANDARD.encode(body(r)?)}));
+        return image_cache::cover(v, base, &cookie, u);
     }
     if op == "validate" || op == "check_ex" {
         if cookie.is_empty() {
@@ -598,22 +524,25 @@ fn read(v: &V, op: &str) -> R<V> {
         } else {
             "https://e-hentai.org/home.php"
         };
-        let response = client()
-            .get(url)
-            .header("Cookie", cookie)
-            .send()
-            .map_err(|_| "network")?;
-        if !ex && response.status().as_u16() == 403 {
-            return Err("unverified");
-        }
-        let bytes = body(checked(Ok(response))?)?;
-        let html = String::from_utf8_lossy(&bytes);
-        if !ex {
-            return validate_home(&html);
-        }
-        let doc = Html::parse_document(&html);
-        if doc.select(&sel("form input[name=apply], form input[name=uh], form input[name=dm], form select[name=dm]")).next().is_none(){return Err("denied")}
-        return Ok(json!({"valid":true}));
+        let check = || {
+            let response = client()
+                .get(url)
+                .header("Cookie", &cookie)
+                .send()
+                .map_err(network::classify)?;
+            if !ex && response.status().as_u16() == 403 {
+                return Err("unverified");
+            }
+            let bytes = body(checked(Ok(response))?)?;
+            let html = String::from_utf8_lossy(&bytes);
+            if !ex {
+                return validate_home(&html);
+            }
+            let doc = Html::parse_document(&html);
+            if doc.select(&sel("form input[name=apply], form input[name=uh], form input[name=dm], form select[name=dm]")).next().is_none(){return Err("denied")}
+            return Ok(json!({"valid":true}));
+        };
+        return if ex { check() } else { confirm_session(check) };
     }
     if base == EX && cookie.is_empty() {
         return Err("guest");
@@ -623,7 +552,6 @@ fn read(v: &V, op: &str) -> R<V> {
         match string(v, "channel") {
             "popular" => same("popular", base)?,
             "top" => same(&format!("toplist.php?tl={}", string(v, "rank")), base)?,
-            "favorites" => same("favorites.php", base)?,
             _ => search(v, base)?,
         }
     } else {
@@ -688,22 +616,27 @@ fn read(v: &V, op: &str) -> R<V> {
 
 type Flight = Arc<OnceLock<R<V>>>;
 static ACTIVE: LazyLock<Mutex<HashMap<String, Flight>>> = LazyLock::new(Default::default);
+fn shared(key: String, fetch: impl FnOnce() -> R<V>) -> R<V> {
+    let flight = ACTIVE.lock().unwrap().entry(key.clone()).or_default().clone();
+    let result = flight.get_or_init(fetch).clone();
+    let mut active = ACTIVE.lock().unwrap();
+    if active.get(&key).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+        active.remove(&key);
+    }
+    result
+}
+
 pub fn dispatch(v: &V) -> V {
     let op = string(v, "op");
-    let out = if matches!(op, "image" | "list" | "detail") {
-        let key = v.to_string();
-        let flight = ACTIVE
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_default()
-            .clone();
-        let r = flight.get_or_init(|| read(v, op)).clone();
-        let mut active = ACTIVE.lock().unwrap();
-        if active.get(&key).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
-            active.remove(&key);
-        }
-        r
+    let out = if matches!(op, "list" | "detail") {
+        shared(v.to_string(), || {
+            let first = read(v, op);
+            if first == Err("login") && v["site"] == "eh" && !string(v,"session").is_empty() {
+                read(v, "validate")?;
+                return read(v, op);
+            }
+            first
+        })
     } else {
         read(v, op)
     };
@@ -715,6 +648,20 @@ pub fn dispatch(v: &V) -> V {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn identity_recheck_is_bounded_and_preserves_uncertain_sessions() {
+        for (first, second, count) in [("login",Ok(json!({})),2), ("login",Err("login"),2),
+            ("login",Err("timeout"),2), ("unverified",Err("unverified"),1)] {
+            let mut attempts = 0;
+            let result = confirm_session(|| {
+                attempts += 1;
+                if attempts == 1 { Err(first) } else { second.clone() }
+            });
+            assert_eq!(result,second);
+            assert_eq!(attempts,count);
+        }
+    }
+
     #[test]
     fn check() {
         assert!(validate_home("<div class='homebox'></div>").is_ok());
@@ -771,8 +718,9 @@ mod tests {
         let d = read(item, "detail").unwrap();
         assert!(!d["previews"].as_array().unwrap().is_empty());
         assert!(d["previews"][0]["thumbnail"].is_string());
+        let dir = tempfile::tempdir().unwrap();
         for url in [&item["cover"], &d["previews"][0]["thumbnail"]] {
-            assert!(read(&json!({"url":url}), "image").unwrap()["bytes"].is_string());
+            assert!(read(&json!({"url":url,"database":dir.path().join("db")}), "image").unwrap()["path"].is_string());
         }
         assert!(data["next"].is_string());
         let more = read(&json!({"url":data["next"]}), "list").unwrap();

@@ -2,6 +2,9 @@ package app.ehviewer.nativeclient
 import androidx.compose.runtime.staticCompositionLocalOf
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.foundation.border
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
@@ -68,7 +71,8 @@ internal data class DisplaySettings(
     val immersive: Boolean = true,
     val doubleTap: Boolean = true,
     val pinch: Boolean = true,
-    val preloadCount: Int = 2,
+    val preloadCount: Int = 8,
+    val preloadConcurrency: Int = 0,
     val fixedMargin: Boolean = false,
     val marginPercent: Int = 0,
     val marginDp: Int = 0,
@@ -79,9 +83,10 @@ internal data class DisplaySettings(
         .put("doubleTap", doubleTap).put("pinch", pinch)
         .put("fixedMargin", fixedMargin).put("marginPercent", marginPercent)
         .put("marginDp", marginDp).put("backdrop", backdrop.name)
-        .put("preloadCount", preloadCount).toString()
+        .put("preloadCount", preloadCount).put("preloadConcurrency", preloadConcurrency).toString()
 
     companion object {
+        val concurrencyOptions = listOf(0, 2, 3, 4, 6, 8)
         val preloadOptions = listOf(2, 4, 8, 12, 16)
         const val key = "display"
         fun decode(raw: String?): DisplaySettings = runCatching {
@@ -97,10 +102,11 @@ internal data class DisplaySettings(
                 json.optBoolean("showPageNumber", true),
                 doubleTap = json.optBoolean("doubleTap", true),
                 pinch = json.optBoolean("pinch", true),
-                preloadCount = json.optInt("preloadCount").takeIf { it in preloadOptions } ?: 2,
+                preloadCount = json.optInt("preloadCount").takeIf { it in preloadOptions } ?: 8,
+                preloadConcurrency = json.optInt("preloadConcurrency").takeIf { it in concurrencyOptions } ?: 0,
                 fixedMargin = json.optBoolean("fixedMargin", false),
-                marginPercent = json.optInt("marginPercent", 0).coerceIn(0, 10),
-                marginDp = json.optInt("marginDp", 0).coerceIn(0, 40) / 2 * 2,
+                marginPercent = json.optInt("marginPercent", 0).coerceIn(-3, 10),
+                marginDp = json.optInt("marginDp", 0).coerceIn(-6, 40) / 2 * 2,
                 backdrop = ReaderBackground.entries.firstOrNull { it.name == json.optString("backdrop") } ?: ReaderBackground.Gray,
             )
     }
@@ -186,10 +192,16 @@ internal fun ReaderPreferences(option: DisplaySettings, offline: Boolean, change
     ReaderSwitch("显示阅读进度", option.showPageNumber, true) { change(option.copy(showPageNumber = it)) }
     ReaderSwitch("双击放大与还原", option.doubleTap, true) { change(option.copy(doubleTap = it)) }
     ReaderSwitch("捏合缩放", option.pinch, true) { change(option.copy(pinch = it)) }
+    Text("图片显示", style = MaterialTheme.typography.labelLarge)
     ReaderAppearance(option, true, change)
-    PreferenceSelect("图片预加载", DisplaySettings.preloadOptions.map { it to "$it 张" }, option.preloadCount, true,
+    Text("图片加载", style = MaterialTheme.typography.labelLarge)
+    PreferenceSelect("沿滑动方向预加载", DisplaySettings.preloadOptions.map { it to "$it 张" }, option.preloadCount, true,
         spacing = JasmineSelectSpacing.Compact) {
         change(option.copy(preloadCount = it))
+    }
+    PreferenceSelect("预加载并发", DisplaySettings.concurrencyOptions.map { it to if (it == 0) "自动" else it.toString() },
+        option.preloadConcurrency, true, spacing = JasmineSelectSpacing.Compact) {
+        change(option.copy(preloadConcurrency = it))
     }
 }
 
@@ -258,16 +270,20 @@ private fun ReaderMargin(value: DisplaySettings, enabled: Boolean, change: (Disp
                 value = if (fixed) value.marginDp / 2f else value.marginPercent.toFloat(),
                 onValueChange = { change(if (fixed) value.copy(marginDp = it.roundToInt() * 2)
                     else value.copy(marginPercent = it.roundToInt())) },
-                valueRange = 0f..maximum.toFloat(), steps = maximum - 1, enabled = enabled,
+                valueRange = -3f..maximum.toFloat(), steps = maximum + 2, enabled = enabled,
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp).semantics {
                     contentDescription = "两侧留白"
                     stateDescription = "左右各 $amount"
                 },
                 thumb = { Box(Modifier.size(14.dp).background(colors.primary, CircleShape)) },
                 track = { slider ->
-                    Box(Modifier.fillMaxWidth().height(3.dp).background(colors.outlineVariant, CircleShape)) {
-                        Box(Modifier.fillMaxWidth(slider.value / maximum).fillMaxHeight()
-                            .background(colors.primary, CircleShape))
+                    Canvas(Modifier.fillMaxWidth().height(4.dp)) {
+                        val zero = size.width * 3f / (maximum + 3)
+                        val at = size.width * (slider.value + 3) / (maximum + 3)
+                        val y = size.height / 2
+                        drawLine(colors.outlineVariant, Offset(0f,y), Offset(size.width,y), size.height, StrokeCap.Round)
+                        drawLine(colors.primary, Offset(zero,y), Offset(at,y), size.height, StrokeCap.Round)
+                        drawCircle(colors.onSurface, 2.dp.toPx(), Offset(zero,y))
                     }
                 },
             )
@@ -298,20 +314,22 @@ private fun ReaderAppearance(value: DisplaySettings, enabled: Boolean, change: (
     }
 }
 
+internal fun DisplaySettings.horizontalMargin(width: Int, density: Float): Int =
+    if (fixedMargin) (marginDp * density).roundToInt() else (width * marginPercent / 100f).roundToInt()
+
 @Composable
 internal fun DisplaySettings.readerEdges(width: Int): Pair<Int, Int> {
     val density = LocalDensity.current
     val direction = LocalLayoutDirection.current
     val cutout = WindowInsets.displayCutout
-    val margin = if (fixedMargin) with(density) { marginDp.dp.roundToPx() }
-        else (width * marginPercent / 100f).roundToInt()
+    val margin = horizontalMargin(width, density.density).coerceAtLeast(0)
     val limit = (width - 1).coerceAtLeast(0) / 2
     return maxOf(margin, cutout.getLeft(density, direction)).coerceAtMost(limit) to
         maxOf(margin, cutout.getRight(density, direction)).coerceAtMost(limit)
 }
 
 @Composable
-private fun ReaderSwitch(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+internal fun ReaderSwitch(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f))
         androidx.compose.material3.Switch(checked, onChange, enabled = enabled,

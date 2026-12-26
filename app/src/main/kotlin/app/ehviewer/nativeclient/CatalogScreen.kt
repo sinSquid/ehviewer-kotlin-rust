@@ -42,6 +42,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
@@ -97,10 +98,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.*
 
 internal data class CatalogItem(val id:Long,val title:String,val author:String,val url:String,val cover:String,
-    val category:String,val rating:String,val pages:String,val favorite:Boolean,val siteFavorite:Boolean) {
+    val category:String,val rating:String,val pages:String,val favorite:Boolean) {
     val info get() = listOfNotNull(category.takeIf { it.isNotBlank() },rating.takeIf { it.isNotBlank() }?.let{"★ $it"},pages.takeIf { it.isNotBlank() }?.let{"$it 页"}).joinToString(" · ")
 }
 internal class CatalogState(val gridState: LazyGridState) {
+    var opening by mutableStateOf<Long?>(null)
     var items by mutableStateOf(emptyList<CatalogItem>())
     var failure by mutableStateOf<LoadFailure?>(null)
     val failed get() = failure != null
@@ -152,7 +154,7 @@ internal fun CatalogScreen(state:CatalogState,gateway:Api,columns:Int,channel:St
                     ) {
                     Row(Modifier.heightIn(min=48.dp).horizontalScroll(categoryScroll).selectableGroup(),
                         horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
-                        listOf("" to "最新","popular" to "热门","top" to "排行","favorites" to "站点收藏").forEach { (id,name) ->
+                        listOf("" to "最新","popular" to "热门","top" to "排行").forEach { (id,name) ->
                             DiscoverCategoryTab("eh$id",name,channel==id) {if(id!=channel) change(id,rank)}
                         }
                     }
@@ -215,8 +217,8 @@ internal fun CatalogScreen(state:CatalogState,gateway:Api,columns:Int,channel:St
             val content = subcompose("grid") {
                 val topPadding = with(LocalDensity.current) { header.height.toDp() }
                 val capture = if (scrollingUnderHeader) topBarBackdrop(topPadding) else Modifier
-                CatalogGrid(state, gateway, true, columns, true, Modifier.fillMaxSize().then(capture),
-                    topPadding=topPadding, onOpen=onOpen)
+                CatalogGrid(state, gateway, state.opening == null, columns, true, Modifier.fillMaxSize().then(capture),
+                    topPadding=topPadding, openingAlbum=state.opening, onOpen=onOpen)
             }.single().measure(constraints)
             layout(constraints.maxWidth, constraints.maxHeight) {
                 content.placeRelative(0, 0)
@@ -308,7 +310,18 @@ internal fun CatalogGrid(
             }
         }
     }
-    // The visible cards have taken their bitmap references by the first completed layout.
+    val visible = remember(gateway) { mutableMapOf<String, android.graphics.Bitmap>() }
+    val returned = remember(gateway) { gateway.returningCovers.toMutableMap() }
+    LaunchedEffect(returned) {
+        withFrameNanos { }
+        returned.clear()
+        gateway.returningCovers = emptyMap()
+    }
+    fun open(item: CatalogItem) {
+        val urls = state.gridState.layoutInfo.visibleItemsInfo.mapNotNull { state.items.getOrNull(it.index)?.cover }
+        gateway.returningCovers = visible.filterKeys { it in urls }
+        onOpen(item)
+    }
     val gridModifier = modifier.fillMaxWidth().graphicsLayer { alpha = listingAlpha.value }
 
     LazyVerticalGrid(
@@ -321,9 +334,11 @@ internal fun CatalogGrid(
     ) {
         items(state.items, key = CatalogItem::id, contentType = { "cover" }) { item ->
             if(columns==1){
-                Row(Modifier.fillMaxWidth().clickable(role=Role.Button,enabled=canOpen){onOpen(item)},
+                Row(Modifier.fillMaxWidth().clickable(role=Role.Button,enabled=canOpen){open(item)},
                     horizontalArrangement=Arrangement.spacedBy(12.dp)){
-                    BookCover(item.cover,gateway,format=CoverFormat.Detail)
+                    BookCover(item.cover, gateway, format = CoverFormat.Detail,
+                        returnedImage = returned[item.cover],
+                        onImage = { if (it == null) visible.remove(item.cover) else visible[item.cover] = it })
                     Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(6.dp)){
                         Text(item.title,maxLines=2,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.titleMedium)
                         if(item.author.isNotBlank()) Text(item.author,maxLines=1,overflow=TextOverflow.Ellipsis)
@@ -337,20 +352,22 @@ internal fun CatalogGrid(
                 modifier = Modifier.clickable(
                     interactionSource = null, indication = null, enabled = canOpen, role = Role.Button,
                 ) {
-                    onOpen(item)
+                    open(item)
                 },
                 shape = RoundedCornerShape(CoverFormat.Grid.radius),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.background),
             ) {
                 BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(0.79f)) {
-                    BookCover(item.cover, gateway, Modifier.matchParentSize(), fadeIn = true, size=IntSize(constraints.maxWidth,constraints.maxHeight))
-                    if (item.favorite || item.siteFavorite) {
-                        Row(Modifier.align(Alignment.TopEnd).padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            if (item.siteFavorite) JasmineIcon(JasmineGlyph.FolderMove, Modifier.size(16.dp).semantics { contentDescription = "已加入站点收藏" },
-                                LocalActionIconColors.current.moveFavorite)
-                            if (item.favorite) JasmineIcon(JasmineGlyph.StarFilled, Modifier.size(16.dp).semantics { contentDescription = "已加入本地收藏" },
-                                LocalJasmineColors.current.status.starred)
-                        }
+                    BookCover(item.cover, gateway, Modifier.matchParentSize(), fadeIn = true,
+                        size = IntSize(constraints.maxWidth, constraints.maxHeight),
+                        returnedImage = returned[item.cover],
+                        onImage = { if (it == null) visible.remove(item.cover) else visible[item.cover] = it },
+                        isScrolling = { state.gridState.isScrollInProgress })
+                    if (item.favorite) {
+                        JasmineIcon(JasmineGlyph.StarFilled,
+                            Modifier.align(Alignment.TopEnd).padding(4.dp).size(16.dp)
+                                .semantics { contentDescription = "已加入本地收藏" },
+                            LocalJasmineColors.current.status.starred)
                     }
                     if (openingAlbum == item.id && loadingHasWaited(150)) {
                         Box(Modifier.matchParentSize().background(FixedColors.black.copy(alpha = 0.16f)),

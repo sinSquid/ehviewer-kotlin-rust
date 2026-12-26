@@ -7,4 +7,4 @@ pub mod storage;
 #[cfg(target_os = "android")]
 mod android;
 
-pub const VERSION: i32 = 2;
+pub const VERSION: i32 = 5;

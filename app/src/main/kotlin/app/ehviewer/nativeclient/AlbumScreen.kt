@@ -88,8 +88,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import org.json.JSONObject
 @Composable
-internal fun AlbumOverview(g:JSONObject,api:Api,authors:List<GalleryTag>,saved:Int?,favorite:Boolean,siteFavorite:Boolean,canRead:Boolean,
-    localActionsEnabled:Boolean, read:(Int, Boolean)->Unit, search:(String)->Unit, remote:()->Unit, toggle:()->Unit, download:()->Unit) {
+internal fun AlbumOverview(g:JSONObject,api:Api,authors:List<GalleryTag>,saved:Int?,favorite:Boolean,canRead:Boolean,
+    localActionsEnabled:Boolean, read:(Int, Boolean)->Unit, search:(String)->Unit, toggle:()->Unit, download:()->Unit) {
     val colors=MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(bottom=6.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
                 Box(Modifier.fillMaxWidth()) {
@@ -124,9 +124,6 @@ internal fun AlbumOverview(g:JSONObject,api:Api,authors:List<GalleryTag>,saved:I
                     AlbumActionIcon(JasmineGlyph.ReadBeginning,"从零开始",canRead,actionColors.read){read(0, false)}
                     AlbumActionIcon(JasmineGlyph.Play,"继续阅读",saved!=null,actionColors.continueRead){saved?.let { read(it, true) }}
                     Spacer(Modifier.weight(1f))
-                    AlbumActionIcon(JasmineGlyph.FolderMove,
-                        if (siteFavorite) "已加入站点收藏，管理收藏目录" else "站点收藏", api.session.isNotEmpty(),
-                        if (siteFavorite) actionColors.moveFavorite else colors.onSurfaceVariant, onClick = remote)
                     AlbumActionIcon(if(favorite) JasmineGlyph.StarFilled else JasmineGlyph.Star,
                         if(favorite)"取消收藏" else "收藏",localActionsEnabled,
                         if(favorite)LocalJasmineColors.current.status.starred else colors.onSurfaceVariant,onClick=toggle)

@@ -51,7 +51,7 @@ internal class CommentSection(detail: JSONObject) {
         busy = true
         try {
             val detail = api.call("detail", "url" to (url + "?hc=1"))
-            val all = detail.readComments()
+            val all = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { detail.readComments() }
             check(all.isNotEmpty() || rows.isEmpty())
             check(!detail.optBoolean("has_more_comments") || all.size > rows.size)
             rows = all

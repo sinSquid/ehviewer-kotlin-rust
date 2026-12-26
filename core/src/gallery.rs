@@ -74,14 +74,20 @@ pub fn request(input: &str) -> Value {
                 | "reader"
                 | "preload"
                 | "focus"
+                | "page_status"
+                | "retry_page"
                 | "stop"
                 | "quota"
                 | "library"
+                | "queue_pending"
+                | "audit_page"
                 | "step"
                 | "ack"
                 | "cache"
-                | "remote"
+                | "release_image"
+                | "promote_page"
                 | "network"
+                | "diagnose"
         )
     ) {
         return crate::catalog::dispatch(&value);
@@ -111,7 +117,7 @@ mod tests {
     use super::*;
     #[test]
     fn page_bounds_and_optional_fields() {
-        let mut req = json!({"version":2,"op":"page","index":0,"detail":{
+        let mut req = json!({"version":crate::VERSION,"op":"page","index":0,"detail":{
             "gallery":{"site":"eh","gid":1,"token":"a","title":"A","page_count":1},
             "tags":[],"previews":[{"index":0,"page_token":"b"}]}});
         assert_eq!(request(&req.to_string())["data"]["page_token"], "b");

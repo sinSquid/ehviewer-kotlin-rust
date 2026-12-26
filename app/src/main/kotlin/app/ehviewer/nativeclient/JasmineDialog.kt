@@ -79,8 +79,9 @@ internal fun JasmineDialog(
 internal fun ActionDialog(
     onDismiss:()->Unit, title:String, text:(@Composable ()->Unit)?=null,
     dismissButton:(@Composable ()->Unit)?=null, confirmButton:@Composable ()->Unit, dismissEnabled: Boolean = true,
+    settingsWidth: Boolean = false,
 ) {
-    JasmineDialog(title,onDismiss,dismissEnabled=dismissEnabled,actions={dismissButton?.invoke();confirmButton()}) { text?.invoke() }
+    JasmineDialog(title,onDismiss,dismissEnabled=dismissEnabled,settingsWidth=settingsWidth,scrollable=settingsWidth,actions={dismissButton?.invoke();confirmButton()}) { text?.invoke() }
 }
 
 @Composable

@@ -28,25 +28,30 @@ import java.util.concurrent.TimeUnit
 internal suspend fun Api.records(action:String="", item:JSONObject=JSONObject(), page:Int=0, vararg extra:Pair<String,String>) =
     call("library","action" to action,"entry" to item.toString(),"page" to page.toString(),*extra).rows("items")
 
-internal fun schedule(ctx:Context,site:String) {
+internal fun schedule(ctx:Context,site:String, recover:Boolean = false) {
     val req=OneTimeWorkRequestBuilder<QueueWorker>()
         .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
         .setInputData(workDataOf("site" to site)).build()
-    WorkManager.getInstance(ctx).enqueueUniqueWork("download-$site",ExistingWorkPolicy.APPEND_OR_REPLACE,req)
+    WorkManager.getInstance(ctx).enqueueUniqueWork("download-$site",
+        if (recover) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.APPEND_OR_REPLACE, req)
 }
 
 class QueueWorker(ctx:Context, params:WorkerParameters):CoroutineWorker(ctx,params) {
     override suspend fun doWork(): Result {
         val site=inputData.getString("site") ?: return Result.failure()
         val ctx=applicationContext
-        val session=PrivatePreferences(ctx).load("session").orEmpty()
+        val session = try { PrivatePreferences(ctx).readStored("session").orEmpty() }
+        catch (_: Exception) { return Result.retry() }
         val api=Api(site,session,ctx.filesDir.resolve("gallery.db").path)
         return try {
             repeat(16) {
                 if(isStopped) return Result.retry()
-                if(PrivatePreferences(ctx).load("session").orEmpty()!=session)return Result.success()
-                val result=api.call("step")
-                if(result.has("tree")) externalStep(ctx,api,result)
+                if(PrivatePreferences(ctx).readStored("session").orEmpty()!=session)return Result.success()
+                val result = api.withImageLease { lease ->
+                    val step = api.call("step", lease)
+                    if (step.has("tree")) externalStep(ctx, api, step, lease)
+                    step
+                }
                 if(result.optBoolean("idle")) return Result.success()
                 delay(if(result.str("state")=="waiting") 550 else 1800)
             }
@@ -56,6 +61,9 @@ class QueueWorker(ctx:Context, params:WorkerParameters):CoroutineWorker(ctx,para
         catch(_:Exception){if(runAttemptCount<3) Result.retry() else Result.failure()}
     }
 }
+
+internal fun JSONObject.shelfCover() =
+    if (optInt("done") > 0) "local:${str("id")}:0" else str("cover")
 
 internal class ShelfSnapshot {
     var rows by mutableStateOf<List<JSONObject>?>(null)
@@ -164,7 +172,7 @@ internal fun Shelf(api:Api, snapshot:ShelfSnapshot, history:Boolean, replay:(JSO
         if(!history && recent!=null){
             Row(Modifier.fillMaxWidth().heightIn(min=68.dp),verticalAlignment=Alignment.CenterVertically){
                 Box(Modifier.width(48.dp).height(51.dp).clickable{open(recent,null,0f)}){
-                    BookCover(if(recent.str("state").isBlank())recent.str("cover") else "local:${recent.str("id")}:0",api,format=CoverFormat.Small)
+                    BookCover(recent.shelfCover(),api,format=CoverFormat.Small)
                 }
                 Column(Modifier.weight(1f).clickable{open(recent,recent.getInt("page"),recent.optDouble("fraction",0.0).toFloat())}){
                     HistoryTitle(recent.str("title"),Modifier.fillMaxWidth())
@@ -275,7 +283,7 @@ internal fun Shelf(api:Api, snapshot:ShelfSnapshot, history:Boolean, replay:(JSO
                     HistoryRow(true, "删除《${r.str("title")}》的阅读进度", { pending = "reset" to listOf(r) }) {
                         if(managing)Checkbox(id in selected,{selected=if(it)selected+id else selected-id})
                         Box(Modifier.width(48.dp).height(51.dp).clickable{open(r,null,0f)}) {
-                            BookCover(if(r.str("state").isNotEmpty()) "local:${id}:0" else r.str("cover"),api,format=CoverFormat.Small)
+                            BookCover(r.shelfCover(),api,format=CoverFormat.Small)
                         }
                         Column(Modifier.weight(1f).clickable {open(r,r.getInt("page"),r.optDouble("fraction",0.0).toFloat())}.padding(vertical=6.dp)){
                             HistoryTitle(r.str("title"),Modifier.fillMaxWidth())
@@ -287,14 +295,16 @@ internal fun Shelf(api:Api, snapshot:ShelfSnapshot, history:Boolean, replay:(JSO
                 }
                 Row(Modifier.fillMaxWidth().clickable {open(r,null,0f)}
                     .padding(vertical=4.dp),verticalAlignment=Alignment.CenterVertically) {
-                    BookCover(if(r.str("state").isNotEmpty()) "local:${id}:0" else r.str("cover"),api,format=CoverFormat.Small)
+                    BookCover(r.shelfCover(),api,format=CoverFormat.Small)
                     Spacer(Modifier.width(8.dp))
                     if (downloads && r.str("state") != "complete") Checkbox(id in selected, { selected = if (it) selected + id else selected - id })
                     Column(Modifier.weight(1f)) {
                         HistoryTitle(r.str("title"),Modifier.fillMaxWidth())
                         if(downloads) {
                             val state = downloadLabel(r.str("state"))
-                            Text(listOf(r.str("group"), state, "${r.str("done")} / ${r.str("total")} 页")
+                            val damaged = r.optInt("damaged")
+                            Text(listOf(r.str("group"), state, "${r.str("done")} / ${r.str("total")} 页",
+                                if (damaged > 0) "损坏 $damaged 页" else "")
                                 .filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
                         }
                         

@@ -24,9 +24,17 @@ class DirectoryTest {
         val api=Api("eh","",db.path,ctx.contentResolver)
         val book=JSONObject("""{"url":"https://e-hentai.org/g/101/abc/","title":"Offline test","page_count":3}""")
         val sample=File(ctx.cacheDir,"image-${System.nanoTime()}")
+        // Synthetic images replace the network step. Reproduce its queued -> running claim
+        // in this isolated fixture before submitting the document acknowledgement.
+        fun claim() {
+            android.database.sqlite.SQLiteDatabase.openDatabase(db.path, null, 0).use { fixture ->
+                fixture.execSQL("UPDATE download SET state='running' WHERE state='queued'")
+            }
+        }
         try {
             check(initialize(db.path,NativeCore.interfaceVersion(),NativeCore::request)==null)
             val entry=api.records("enqueue",book,0,"detail" to JSONObject().put("gallery",book).toString(),"tree" to folder.uri.toString()).single()
+            claim()
             for(i in 0..2) {
                 val bitmap=Bitmap.createBitmap(90,120,Bitmap.Config.ARGB_8888)
                 bitmap.eraseColor(android.graphics.Color.rgb(40,60,80+i))
@@ -36,16 +44,17 @@ class DirectoryTest {
                     api.records("pause",book)
                     assertTrue(api.call("step").getBoolean("idle"))
                     api.records("resume",book)
-                    externalStep(ctx,api,api.call("step"))
+                    assertFalse(api.call("ack","result" to staged.toString()).getBoolean("accepted"))
+                    claim()
                 }
-                externalStep(ctx,api,staged)
+                api.withImageLease { lease -> externalStep(ctx,api,staged,lease) }
                 assertEquals(i+1,api.records().single().getInt("done"))
                 sample.delete()
             }
             assertEquals("complete",api.records().single().str("state"))
             val d=api.call("library","action" to "offline","entry" to book.toString())
             assertEquals(3,d.rows("previews").size)
-            assertNotNull(api.decodeCover(d.getJSONObject("gallery").str("cover")))
+            assertNotNull(api.cover(d.getJSONObject("gallery").str("cover"), androidx.compose.ui.unit.IntSize(45,60)))
             for(i in 0..2){
                 val path=api.call("reader","book" to book.str("url"),"index" to "$i","count" to "3","offline" to "true").getString("path")
                 assertTrue(path.startsWith("content://"))
@@ -57,6 +66,7 @@ class DirectoryTest {
             assertTrue(api.records("documents",entry).isEmpty())
             assertTrue(PageSource(ctx.contentResolver,kept.first().str("uri")).inputStream().use{it.read()>=0})
             val again=api.records("enqueue",book,0,"detail" to JSONObject().put("gallery",book).toString(),"tree" to folder.uri.toString()).single()
+            claim()
             kept.forEachIndexed { index,doc->
                 val page=JSONObject(again.toString()).put("index",index).put("uri",doc.str("uri")).put("digest",doc.str("digest"))
                 assertTrue(api.call("ack","result" to page.toString()).getBoolean("accepted"))

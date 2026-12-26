@@ -76,9 +76,44 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
         retryMessage?.let(notice::dismiss)
         retryMessage = null
     }
-    val siteFavorites = remember { mutableStateMapOf<String, Boolean>() }
+    var opening by remember { mutableStateOf<Long?>(null) }
+    var openJob by remember { mutableStateOf<Job?>(null) }
+    var prepared by remember { mutableStateOf<JSONObject?>(null) }
+    fun cancelOpen() {
+        openJob?.cancel()
+        openJob = null
+        opening = null
+        api.returningCovers = emptyMap()
+    }
+    fun openItem(item: CatalogItem) {
+        if (opening != null) return
+        opening = item.id
+        openJob = scope.launch {
+            try {
+                val result = api.call("detail", "url" to item.url)
+                ensureActive()
+                if (tab == MainTab.Discover && opening == item.id) {
+                    prepared = result
+                    detail = item.url
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val issue = e.loadFailure("详情加载失败")
+                if (issue.needsLogin) notice.failure(issue.reason, "登录", signIn)
+                else notice.failure(issue.reason, "重试") {
+                    if (tab == MainTab.Discover && detail == null && entries.any { it.str("url") == item.url }) openItem(item)
+                }
+                api.returningCovers = emptyMap()
+            } finally {
+                if (openJob === coroutineContext[Job]) { opening = null; openJob = null }
+            }
+        }
+    }
+    BackHandler(opening != null) { cancelOpen() }
     fun fetch(more: Boolean = false, restorePosition: Boolean = false, refresh: Boolean = false,
         restoredOffset: IntArray? = null) {
+        if (!more && opening != null) cancelOpen()
         val keep = refresh && entries.isNotEmpty()
         clearRetry()
         job?.cancel()
@@ -99,10 +134,7 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
                 while (true) {
                     if (!visited.add(url)) throw ApiError("pagination", "分页地址重复")
                     val data=api.call("list","channel" to channel,"rank" to rank,"url" to url,"block" to block(),*args.toTypedArray())
-                    val incoming = data.rows("items").let { items ->
-                        if (channel != "favorites") items
-                        else items.filter { siteFavorites[it.str("url")] != false }.onEach { siteFavorites[it.str("url")] = true }
-                    }
+                    val incoming = data.rows("items")
                     val result = (previous + incoming).distinctBy { it.str("gid") }
                     url=data.str("next")
                     if (result.size != previous.size || url.isBlank()) {
@@ -145,11 +177,11 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
     var beforeSearchRank by rememberSaveable { mutableStateOf<String?>(null) }
     var beforeSearch by remember { mutableStateOf<Source?>(null) }
     var beforeSearchOffset by rememberSaveable { mutableStateOf<IntArray?>(null) }
-    var remoteChanged by remember{mutableStateOf(false)}
     fun snapshot() {
         sources[channel + rank.takeIf { channel == "top" }.orEmpty()] = capture()
     }
     fun change(c: String, r: String = rank, restore: Source? = null, position: IntArray? = null) {
+        cancelOpen()
         job?.cancel()
         clearRetry()
         if (beforeSearchChannel == null) snapshot()
@@ -202,32 +234,20 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
             runCatching { api.call("searches","kind" to "history","action" to "save","entry" to query) }
         }
     }
-    LaunchedEffect(api) { if (detail == null) fetch(restorePosition=true) }
+    LaunchedEffect(api) { if (detail == null && tab == MainTab.Discover) fetch(restorePosition=true) }
     DisposableEffect(tab, detail, api) {
         onDispose {
             clearRetry()
         }
     }
     if (detail != null) {
-        Details(api, detail!!, origin, jump, jumpFraction, { siteFavorites[it] == true }, { book, favorite ->
-            siteFavorites[book] = favorite
-            sources.remove("favorites")
-            if (!favorite) {
-                if (channel == "favorites") entries = entries.filterNot { it.str("url") == book }
-                if (beforeSearchChannel == "favorites") {
-                    beforeSearch = beforeSearch?.let { saved ->
-                        saved.copy(entries = saved.entries.filterNot { it.str("url") == book })
-                    }
-                }
-            }
-            remoteChanged = true
-        }, {
+        Details(api, detail!!, origin, prepared, jump, jumpFraction, {
             detail=null
+            prepared = null
             savedOrigin=null; jump=null
             clear()
-            if ((remoteChanged && channel=="favorites") || (entries.isEmpty() && !busy)) fetch(restorePosition=true,refresh=true)
-            remoteChanged=false
-        }) { tag -> clear(); detail=null; savedOrigin=null;jump=null; fields.clear(); fields["query"]=tag; search() }
+            if (entries.isEmpty() && !busy) fetch(restorePosition=true,refresh=true)
+        }) { tag -> clear(); detail=null; prepared=null; savedOrigin=null;jump=null; fields.clear(); fields["query"]=tag; search() }
         return
     }
     DisposableEffect(notice) {
@@ -257,14 +277,14 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
     }
     run {
         val catalog=remember(state){CatalogState(state)}
-        val remote = siteFavorites.toMap()
-        catalog.items = remember(entries, local, remote) {
+        catalog.items = remember(entries, local) {
             entries.map {
                 val url = it.str("url")
                 CatalogItem(it.getLong("gid"), it.str("title"), it.str("uploader"), url, it.str("cover"),
-                    it.str("category"), it.str("rating"), it.str("page_count"), url in local, remote[url] == true)
+                    it.str("category"), it.str("rating"), it.str("page_count"), url in local)
             }
         }
+        catalog.opening = opening
         catalog.loading=busy
         catalog.failure=failure
         catalog.hasMore=next.isNotBlank()
@@ -272,12 +292,20 @@ internal fun Feed(api: Api, external: String?, clear: ()->Unit, switch: ()->Unit
         catalog.onBack = { change("", "11") }
         val query=active["query"].orEmpty().ifBlank {if(active.isEmpty()) "" else "组合筛选"}
         CatalogScreen(catalog,api,4,channel,rank,query,{ c, r -> change(c, r) },
-            ::editSearch,{
+            { cancelOpen(); editSearch() },{
                 change(beforeSearchChannel.orEmpty(), beforeSearchRank ?: rank, beforeSearch, beforeSearchOffset)
-            },{if (!busy) fetch(refresh=true)}){detail=it.url}
+            },{if (!busy) fetch(refresh=true)}, ::openItem)
     }
     }
-    MainNavigation(tab,true,inset,backdrop,Modifier.align(Alignment.BottomCenter),{ notice.navigationHeight = it.height }, {tab=it})
+    MainNavigation(tab,true,inset,backdrop,Modifier.align(Alignment.BottomCenter),{ notice.navigationHeight = it.height }, { nextTab ->
+        if (tab != nextTab) {
+            cancelOpen()
+            job?.cancel()
+            busy = false
+            tab = nextTab
+            if (tab == MainTab.Discover && entries.isEmpty()) fetch(restorePosition = true)
+        }
+    })
     }
 }
 

@@ -38,7 +38,7 @@ internal class PrivatePreferences(context: Context) {
 
     // A successful explicit login gets a fresh key. This also recovers from a
     // permanently invalidated key without disturbing other encrypted preferences.
-    fun replaceAccount(value: String?) {
+    fun replaceAccount(value: String?, remembered: SavedLogin? = null, forget: Boolean = false) = synchronized(PrivatePreferences::class.java) {
         val name = "session"
         val previous = try { preferences.getString(name, null) } catch (_: ClassCastException) { null }
         val oldAlias = previous?.split(':')?.takeIf { it.size == 3 }?.firstOrNull()?.let {
@@ -49,8 +49,17 @@ internal class PrivatePreferences(context: Context) {
             val id = java.util.UUID.randomUUID().toString()
             edit.putString(name, id + ":" + encrypt(name, value, createKey(accountAlias(id))))
         }
+        if (remembered != null) {
+            edit.putString("remembered", encrypt("remembered", remembered.encode(), writeKey()))
+        } else if (forget) {
+            edit.remove("remembered")
+        } else {
+            val old = runCatching { readStored("remembered")?.let(SavedLogin::decode) }.getOrNull()
+            if (old != null) edit.putString("remembered", encrypt("remembered", old.paused().encode(), writeKey()))
+        }
         check(edit.commit())
         if (oldAlias != null) runCatching { keyStore().deleteEntry(oldAlias) }
+        Unit
     }
 
     private fun encrypt(name: String, value: String, key: SecretKey): String {

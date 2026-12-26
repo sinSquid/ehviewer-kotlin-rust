@@ -28,12 +28,9 @@ fn exchange(http: &Client, jar: &Jar, mut url: Url, form: &[(String, String)]) -
         if let Some(cookies) = jar.cookies(&url) {
             req = req.header("Cookie", cookies)
         }
-        let res = req.send().map_err(|e| {
-            if e.is_timeout() {
-                "timeout"
-            } else {
-                "forum_network"
-            }
+        let res = req.send().map_err(|error| match network::classify(error) {
+            "network" => "forum_network",
+            code => code,
         })?;
         let status = res.status().as_u16();
         jar.set_cookies(&mut res.headers().get_all(SET_COOKIE).iter(), &url);

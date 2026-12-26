@@ -12,12 +12,17 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.foundation.lazy.LazyListState
+import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -54,6 +59,23 @@ internal class ReaderZoom(
     private var transform by mutableStateOf(ImageTransform(initialScale, initialOrigin))
     val scale: Float get() = transform.scale
     val topLeft: Offset get() = transform.topLeft
+
+    fun snapshot() = floatArrayOf(scale / initialScale,
+        (viewport.width / 2f - topLeft.x) / (page.width * scale),
+        (viewport.height / 2f - topLeft.y) / (page.height * scale))
+
+    companion object {
+        fun restore(page: ReaderPage, index: Int, size: IntSize, width: Int, saved: FloatArray): ReaderZoom {
+            val base = minOf(width.toFloat() / page.width, size.height.toFloat() / page.height)
+            val scale = base * saved[0]
+            val origin = Offset(size.width / 2f - page.width * scale * saved[1],
+                size.height / 2f - page.height * scale * saved[2])
+            return ReaderZoom(page, index, size, base, origin).also {
+                it.transform = ImageTransform(scale, origin)
+                it.apply(Offset.Zero, Offset.Zero, 1f)
+            }
+        }
+    }
 
     fun resized(size: IntSize, fit: Boolean): ReaderZoom {
         if (size == viewport || size.height <= 0) return this
@@ -118,7 +140,7 @@ internal fun ZoomedReaderPage(
     zoom: ReaderZoom,
     modifier: Modifier,
     onTap: (Offset) -> Unit,
-    doubleTap: Boolean, pinch: Boolean, onReset: () -> Unit,
+    doubleTap: Boolean, pinch: Boolean, enabled: Boolean, onReset: () -> Unit,
 ) {
     val page = zoom.page
     val scale = zoom.scale
@@ -140,11 +162,14 @@ internal fun ZoomedReaderPage(
     val preview = remember(page.bitmap) { page.bitmap.asImageBitmap() }
     Canvas(
         modifier.clipToBounds()
-            .pointerInput(zoom, doubleTap) { detectTapGestures(onTap = onTap, onDoubleTap = if (doubleTap) ({ onReset() }) else null) }
-            .pointerInput(zoom, pinch) {
-                detectTransformGestures { anchor, pan, factor, _ ->
-                    if (!zoom.apply(anchor, pan, if (pinch) factor else 1f)) onReset()
-                }
+            .pointerInput(zoom, doubleTap, enabled) {
+                if (enabled) detectTapGestures(onTap = onTap, onDoubleTap = if (doubleTap) ({ onReset() }) else null)
+            }
+            .pointerInput(zoom, pinch, enabled) {
+                if (!enabled) return@pointerInput
+                if (pinch) detectTransformGestures { anchor, pan, factor, _ ->
+                    if (!zoom.apply(anchor, pan, factor)) onReset()
+                } else detectDragGestures { change, delta -> zoom.apply(change.position, delta, 1f) }
             },
     ) {
         scaledImage(preview, topLeft, page.width * scale, page.height * scale)
@@ -153,6 +178,47 @@ internal fun ZoomedReaderPage(
             scaledImage(region.image, topLeft + Offset(source.left * scale, source.top * scale),
                 source.width * scale, source.height * scale)
         }
+    }
+}
+
+// The strip scales its cross axis in a graphics layer. Decode only the exposed
+// source rectangle after the gesture settles, keeping the base bitmap in place.
+@Composable
+internal fun Modifier.stripDetail(
+    page: ReaderPage, list: LazyListState, index: Int, vertical: Boolean,
+    reverse: Boolean, scale: Float, pan: Float, crossSize: Int, inset: Int,
+): Modifier {
+    if (page.bitmap.width >= page.width && page.bitmap.height >= page.height) return this
+    val tile = produceState<Tile?>(null, page, list, Triple(scale, pan, crossSize)) {
+        snapshotFlow {
+            val layout = list.layoutInfo
+            val item = layout.visibleItemsInfo.firstOrNull { it.index == index } ?: return@snapshotFlow null
+            val start = if (reverse) layout.viewportEndOffset - item.offset - item.size else item.offset
+            val length = item.size - if (vertical) 0 else 2 * inset
+            val cross = crossSize * scale
+            if (length <= 0 || cross <= 0f) return@snapshotFlow null
+            val alongStart = start + if (vertical) 0 else inset
+            val a = (-alongStart.toFloat() / length).coerceIn(0f, 1f)
+            val b = ((layout.viewportEndOffset - alongStart).toFloat() / length).coerceIn(0f, 1f)
+            val c = ((cross / 2 - crossSize / 2f - pan) / cross).coerceIn(0f, 1f)
+            val d = ((cross / 2 + crossSize / 2f - pan) / cross).coerceIn(0f, 1f)
+            if (vertical) IntRect(floor(c * page.width).toInt(), floor(a * page.height).toInt(),
+                ceil(d * page.width).toInt(), ceil(b * page.height).toInt())
+            else IntRect(floor(a * page.width).toInt(), floor(c * page.height).toInt(),
+                ceil(b * page.width).toInt(), ceil(d * page.height).toInt())
+        }.collectLatest { crop ->
+            if (crop == null || crop.width <= 0 || crop.height <= 0) return@collectLatest
+            delay(130)
+            value = decodeTile(page.file, crop)
+        }
+    }
+    return drawWithContent {
+        drawContent()
+        val detail = tile.value ?: return@drawWithContent
+        val source = detail.source
+        val sx = size.width / page.width
+        val sy = size.height / page.height
+        scaledImage(detail.image, Offset(source.left * sx, source.top * sy), source.width * sx, source.height * sy)
     }
 }
 
@@ -189,4 +255,7 @@ private suspend fun decodeTile(file: PageSource, crop: IntRect): Tile? = withCon
     }
 }
 
-internal data class ReaderPage(val file:PageSource,val bitmap:android.graphics.Bitmap,val width:Int,val height:Int)
+internal data class ReaderPage(
+    val file: PageSource, val bitmap: android.graphics.Bitmap, val width: Int, val height: Int,
+    val timing: ImageTiming? = null,
+)

@@ -27,6 +27,15 @@ import kotlinx.coroutines.withContext
 internal val LocalBackgroundShield = compositionLocalOf { false }
 
 class MainActivity : ComponentActivity() {
+    internal var readerMemory: ReaderBitmaps? = null
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            readerMemory?.resize(ReaderBudget.Critical)
+        }
+    }
+
     private val ui by lazy { getSharedPreferences("ui",0) }
     private var obscured by mutableStateOf(false)
     private var paused = true

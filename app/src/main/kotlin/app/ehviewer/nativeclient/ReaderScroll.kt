@@ -1,4 +1,5 @@
 package app.ehviewer.nativeclient
+import kotlinx.coroutines.sync.withLock
 
 import android.util.Log
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -37,6 +38,29 @@ internal fun Modifier.traceReaderScroll(list: LazyListState): Modifier {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
             } while (event.changes.any { it.pressed })
             list.traceScroll("release")
+        }
+    }
+}
+
+internal class ProgressWriter(private val persist: suspend (Pair<Int, Float>) -> Unit) {
+    private val lock = kotlinx.coroutines.sync.Mutex()
+    private var pending: Pair<Int, Float>? = null
+
+    suspend fun save(position: Pair<Int, Float>) {
+        pending = position
+        flush()
+    }
+
+    suspend fun flush(): Boolean = lock.withLock {
+        val next = pending ?: return@withLock true
+        try {
+            persist(next)
+            if (pending == next) pending = null
+            true
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
         }
     }
 }

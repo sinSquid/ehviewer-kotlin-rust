@@ -29,7 +29,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     let tx = db.transaction()?;
     match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))? {
         0 => tx.execute_batch(V1)?,
-        1..=6 => (),
+        1..=7 => (),
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
     if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))? == 1 {
@@ -60,6 +60,12 @@ pub fn open(path: &Path) -> Result<Connection> {
             CREATE TABLE document_page(gallery_id INTEGER NOT NULL REFERENCES download(gallery_id) ON DELETE CASCADE,
             page INTEGER NOT NULL,uri TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(gallery_id,page));
             PRAGMA user_version=6;")?;
+    }
+    if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? == 6 {
+        tx.execute_batch("CREATE TABLE damaged_page(
+            gallery_id INTEGER NOT NULL REFERENCES download(gallery_id) ON DELETE CASCADE,
+            page INTEGER NOT NULL, PRIMARY KEY(gallery_id,page));
+            PRAGMA user_version=7;")?;
     }
     tx.commit()?;
     Ok(db)

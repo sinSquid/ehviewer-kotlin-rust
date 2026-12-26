@@ -9,7 +9,7 @@ internal object NativeCore {
     external fun request(payload: String): String?
 }
 
-internal const val VERSION = 2
+internal const val VERSION = 5
 
 internal data class Gallery(val site: String, val gid: Long, val token: String, val title: String,
                             val cover: String?, val pageCount: Int?)

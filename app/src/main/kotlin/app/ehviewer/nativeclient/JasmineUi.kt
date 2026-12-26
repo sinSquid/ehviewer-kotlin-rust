@@ -967,13 +967,17 @@ internal enum class CoverFormat(val width: Dp, val height: Dp, val radius: Dp) {
 @Composable
 internal fun BookCover(
     albumId: String, gateway: Api, modifier: Modifier = Modifier, fadeIn: Boolean = false,
-    format: CoverFormat = CoverFormat.Grid, size: IntSize = IntSize(300,420), returnedImage: Bitmap? = null, onImage: ((Bitmap?) -> Unit)? = null,
+    format: CoverFormat = CoverFormat.Grid, size: IntSize = with(androidx.compose.ui.platform.LocalDensity.current) {
+        IntSize(format.width.roundToPx(), format.height.roundToPx())
+    }, returnedImage: Bitmap? = null, onImage: ((Bitmap?) -> Unit)? = null,
     placeholderColor: Color? = null, fadeInMillis: Int = 160, isScrolling: (() -> Boolean)? = null,
 ) {
     var attempt by remember(albumId, gateway, size) { mutableStateOf(0) }
     var failed by remember(albumId, gateway, size) { mutableStateOf(false) }
     val cached = remember(albumId, gateway, size) { returnedImage ?: gateway.cachedCover(albumId, size) }
     var image by remember(albumId, gateway, size) { mutableStateOf<Bitmap?>(cached) }
+    val started = remember(albumId, gateway, size, attempt) { android.os.SystemClock.elapsedRealtime() }
+    var timing by remember(albumId, gateway, size) { mutableStateOf<ImageTiming?>(null) }
     var showPlaceholder by remember(albumId, gateway, size) { mutableStateOf(false) }
     var fading by remember(albumId, gateway, size, fadeIn) { mutableStateOf(false) }
     val opacity = remember(albumId, gateway, size, fadeIn) { Animatable(0f) }
@@ -987,8 +991,9 @@ internal fun BookCover(
             showPlaceholder = true
             val loaded = gateway.cover(albumId, size)
             failed = loaded == null && albumId.isNotBlank()
-            fading = loaded != null && fadeIn && isScrolling?.invoke() != true
-            image = loaded
+            fading = loaded != null && !loaded.cached && fadeIn && isScrolling?.invoke() != true
+            timing = loaded?.timing
+            image = loaded?.bitmap
         } catch (canceled: CancellationException) {
             throw canceled
         } catch (_: Exception) {
@@ -1022,7 +1027,11 @@ internal fun BookCover(
                 bitmap.asImageBitmap(),
                 contentDescription = null,
                 modifier = Modifier.matchParentSize()
-                    .then(if (fading) Modifier.graphicsLayer { alpha = opacity.value } else Modifier),
+                    .then(if (fading) Modifier.graphicsLayer { alpha = opacity.value } else Modifier)
+                    .drawWithContent {
+                        drawContent()
+                        timing?.firstDraw(started, cover = true)
+                    },
                 contentScale = ContentScale.Crop,
             )
         }

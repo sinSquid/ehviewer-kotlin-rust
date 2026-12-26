@@ -22,7 +22,7 @@ fn row_id(db: &Connection, v: &V, g: &V) -> Db<i64> {
     db.query_row("INSERT INTO gallery(owner,site,gid,token,title,cover) VALUES(?,?,?,?,?,?) ON CONFLICT(owner,site,gid) DO UPDATE SET title=excluded.title,token=excluded.token,cover=coalesce(nullif(excluded.cover,\x27\x27),gallery.cover) RETURNING id",params![owner(v),site,id["gid"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?,string(&id,"token"),string(g,"title"),string(g,"cover").strip_prefix("https://").map(|_|string(g,"cover"))],|r|r.get(0))
 }
 fn rows(db: &Connection, v: &V) -> Db<Vec<V>> {
-    let mut s=db.prepare("SELECT g.id,g.gid,g.title,g.token,h.page,h.viewed_at,f.gallery_id,d.state,d.done,d.total,d.label,d.directory,d.position,g.cover,h.fraction,d.tree FROM gallery g LEFT JOIN history h ON g.id=h.gallery_id LEFT JOIN favorite f ON g.id=f.gallery_id LEFT JOIN download d ON g.id=d.gallery_id WHERE g.owner=? AND g.site=? ORDER BY h.viewed_at DESC,g.id DESC")?;
+    let mut s=db.prepare("SELECT g.id,g.gid,g.title,g.token,h.page,h.viewed_at,f.gallery_id,d.state,d.done,d.total,d.label,d.directory,d.position,g.cover,h.fraction,d.tree,(SELECT count(*) FROM damaged_page WHERE gallery_id=g.id) FROM gallery g LEFT JOIN history h ON g.id=h.gallery_id LEFT JOIN favorite f ON g.id=f.gallery_id LEFT JOIN download d ON g.id=d.gallery_id WHERE g.owner=? AND g.site=? ORDER BY h.viewed_at DESC,g.id DESC")?;
     let site = string(v, "site");
     let mut marks = db.prepare("SELECT page FROM bookmark WHERE gallery_id=? ORDER BY page")?;
     let mut entries = vec![];
@@ -35,7 +35,7 @@ fn rows(db: &Connection, v: &V) -> Db<Vec<V>> {
         let gid: i64 = r.get(1)?;
         let base = if site == "ex" { EX } else { EH };
         let token: String = r.get(3)?;
-        entries.push(json!({"tree":r.get::<_,Option<String>>(15)?,"fraction":r.get::<_,Option<f64>>(14)?,"cover":r.get::<_,Option<String>>(13)?,"id":id,"gid":gid,"url":format!("{base}g/{gid}/{token}/"),"title":r.get::<_,String>(2)?,"page":r.get::<_,Option<i32>>(4)?,"time":r.get::<_,Option<i64>>(5)?,"favorite":r.get::<_,Option<i64>>(6)?.is_some(),"marks":pages,"state":r.get::<_,Option<String>>(7)?,"done":r.get::<_,Option<i32>>(8)?,"total":r.get::<_,Option<i32>>(9)?,"group":r.get::<_,Option<String>>(10)?,"dir":r.get::<_,Option<String>>(11)?,"position":r.get::<_,Option<i64>>(12)?}));
+        entries.push(json!({"damaged":r.get::<_,i64>(16)?,"tree":r.get::<_,Option<String>>(15)?,"fraction":r.get::<_,Option<f64>>(14)?,"cover":r.get::<_,Option<String>>(13)?,"id":id,"gid":gid,"url":format!("{base}g/{gid}/{token}/"),"title":r.get::<_,String>(2)?,"page":r.get::<_,Option<i32>>(4)?,"time":r.get::<_,Option<i64>>(5)?,"favorite":r.get::<_,Option<i64>>(6)?.is_some(),"marks":pages,"state":r.get::<_,Option<String>>(7)?,"done":r.get::<_,Option<i32>>(8)?,"total":r.get::<_,Option<i32>>(9)?,"group":r.get::<_,Option<String>>(10)?,"dir":r.get::<_,Option<String>>(11)?,"position":r.get::<_,Option<i64>>(12)?}));
     }
     Ok(entries)
 }
@@ -172,7 +172,7 @@ fn mutate(v: &V) -> Db<V> {
             }
             "pause" | "cancel" | "resume" | "repair" => {
                 tx.execute(
-                    "UPDATE download SET state=?1,done=CASE WHEN ?3='repair' THEN 0 ELSE done END WHERE gallery_id=?2 AND (
+                    "UPDATE download SET state=?1,done=CASE WHEN ?3='repair' THEN COALESCE((SELECT min(page) FROM damaged_page WHERE gallery_id=?2),0) ELSE done END WHERE gallery_id=?2 AND (
                         (?3='pause' AND state IN ('queued','running')) OR
                         (?3='cancel' AND state IN ('queued','running','paused','failed','blocked','login','limit')) OR
                         (?3='resume' AND state IN ('paused','cancelled','failed','blocked','login','limit')) OR
@@ -237,6 +237,8 @@ fn mutate(v: &V) -> Db<V> {
                         r.get(0)
                     })?;
                 data["offline"] = json!(true);
+                data["downloadId"] = json!(id);
+                data["tree"] = json!(tx.query_row("SELECT tree FROM download WHERE gallery_id=?",[id],|r|r.get::<_,String>(0))?);
                 data["pages"] = json!([]);
                 data["gallery"]["cover"] = json!(format!("local:{id}:0"));
                 data["previews"] = V::Array(
@@ -320,6 +322,38 @@ fn valid_image(p: &Path) -> bool {
     reader.limits(limits);
     reader.decode().is_ok()
 }
+// Recheck the same download and document identity after reading outside the DB lock.
+fn audit_page(v: &V) -> Db<V> {
+    let mut db = open(v)?;
+    let id = string(v, "id").parse::<i64>().map_err(|_|rusqlite::Error::InvalidQuery)?;
+    let page = string(v, "index").parse::<usize>().map_err(|_|rusqlite::Error::InvalidQuery)?;
+    let row: (String, String, Option<String>, Option<String>) = db.query_row(
+        "SELECT d.directory,d.tree,p.uri,p.digest FROM download d JOIN gallery g ON g.id=d.gallery_id
+         LEFT JOIN document_page p ON p.gallery_id=d.gallery_id AND p.page=?1
+         WHERE d.gallery_id=?2 AND g.owner=?3 AND g.site=?4 AND d.state='complete' AND d.total>?1",
+        params![page,id,owner(v),string(v,"site")], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let (directory,tree,uri,digest) = row;
+    let valid = if tree.is_empty() {
+        valid_image(&Path::new(&directory).join(page.to_string()))
+    } else {
+        if uri.as_deref().unwrap_or("") != string(v,"uri") {return Ok(json!({"changed":true}));}
+        digest.is_some_and(|d| !d.is_empty() && d == string(v,"digest"))
+    };
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM download d JOIN gallery g ON d.gallery_id=g.id
+        LEFT JOIN document_page p ON p.gallery_id=d.gallery_id AND p.page=?1
+        WHERE g.id=?2 AND g.owner=?3 AND g.site=?4 AND d.state='complete' AND d.directory=?5 AND d.tree=?6
+        AND COALESCE(p.uri,'')=?7)",params![page,id,owner(v),string(v,"site"),directory,tree,uri.unwrap_or_default()],|r|r.get(0))?;
+    if !current {return Ok(json!({"changed":true}));}
+    if valid {
+        tx.execute("DELETE FROM damaged_page WHERE gallery_id=? AND page=?",params![id,page])?;
+    } else {
+        tx.execute("INSERT OR IGNORE INTO damaged_page VALUES(?,?)",params![id,page])?;
+    }
+    tx.commit()?;
+    Ok(json!({"valid":valid}))
+}
+
 fn step(v: &V) -> R<V> {
     if super::pages::foreground_busy() {
         return Ok(json!({"idle":false,"state":"waiting"}));
@@ -381,8 +415,12 @@ fn step(v: &V) -> R<V> {
         let result = read(&q, "reader")?;
         let src = string(&result, "path");
         if !valid_image(Path::new(src)) {
-            let _ = fs::remove_file(src);
-            return Err("parse");
+            // Replace a corrupt shared file atomically, without unlinking another reader's source.
+            q["retry"] = json!("yes");
+            let fresh = read(&q, "reader")?;
+            if !valid_image(Path::new(string(&fresh, "path"))) {
+                return Err("parse");
+            }
         }
         source = Some(src.to_owned());
         Ok(())
@@ -406,9 +444,12 @@ fn step(v: &V) -> R<V> {
             .and_then(|_| fs::rename(tmp, dir.join(i.to_string())))
             .map_err(|_| "storage");
     }
+    if result.is_ok() && !external {
+        tx.execute("DELETE FROM damaged_page WHERE gallery_id=? AND page<=?",params![id,i]).map_err(|_|"storage")?;
+    }
     let completed = if result.is_ok() { (i + 1).min(n) } else { i };
     let status = match result {
-        Err("limit") => "limit",
+        Err("limit" | "rate_limited") => "limit",
         Err("guest" | "login") => "login",
         Err("denied") => "blocked",
         Err(_) => "failed",
@@ -434,43 +475,25 @@ fn acknowledge(v: &V) -> Db<V> {
     let changed=tx.execute("UPDATE download SET state=CASE WHEN ?1 THEN 'failed' WHEN done+1=total THEN 'complete' ELSE 'running' END, done=done+(NOT ?1) WHERE gallery_id=?2 AND done=?3 AND state='running' AND tree=?4 AND gallery_id IN(SELECT id FROM gallery WHERE owner=?5 AND site=?6)",params![failed,id,i,string(&page,"tree"),owner(v),string(v,"site")])?;
     if changed == 1 && !failed {
         save_document(&tx, id, i, &page)?;
+        tx.execute("DELETE FROM damaged_page WHERE gallery_id=? AND page=?",params![id,i])?;
     }
     tx.commit()?;
     Ok(json!({"accepted":changed==1}))
 }
 pub(super) fn run(v: &V, op: &str) -> R<V> {
     match op {
+        "audit_page" => audit_page(v).map_err(|_|"storage"),
+        "queue_pending" => {
+            let db=open(v).map_err(|_|"storage")?;
+            let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM download d JOIN gallery g ON g.id=d.gallery_id
+                WHERE g.owner=? AND g.site=? AND d.state IN ('queued','running'))",
+                params![owner(v),string(v,"site")], |r|r.get(0)).map_err(|_|"storage")?;
+            Ok(json!({"pending":pending}))
+        }
         "library" => mutate(v).map_err(|_| "storage"),
         "step" => step(v),
         "ack" => acknowledge(v).map_err(|_| "storage"),
-        "cache" => {
-            let root = Path::new(string(v, "database"))
-                .parent()
-                .ok_or("storage")?
-                .join("reading");
-            let mut files = vec![];
-            for d in fs::read_dir(root).into_iter().flatten().flatten() {
-                for f in fs::read_dir(d.path()).into_iter().flatten().flatten() {
-                    if f.path().extension().is_none() {
-                        if let Ok(m) = f.metadata() {
-                            files.push((m.modified().ok(), m.len(), f.path()))
-                        }
-                    }
-                }
-            }
-            let mut bytes: u64 = files.iter().map(|p| p.1).sum();
-            let limit = string(v, "cap").parse::<u64>().unwrap_or(512) * 1024 * 1024;
-            files.sort();
-            for (_, n, p) in files {
-                if bytes <= limit {
-                    break;
-                }
-                if fs::remove_file(p).is_ok() {
-                    bytes -= n
-                }
-            }
-            Ok(json!({"mb":bytes/1024/1024}))
-        }
+        "cache" => image_cache::manage(v, false),
         _ => Err("invalid_request"),
     }
 }
@@ -511,6 +534,32 @@ mod tests {
         v["session"] = json!("other");
         assert!(offline(&v, 2, 0).is_none());
     }
+    #[test]
+    fn multiple_bad_pages_and_recovery_are_account_scoped() {
+        let tmp=tempfile::tempdir().unwrap();
+        let book=json!({"url":"https://e-hentai.org/g/8/ab/","title":"sample","page_count":4});
+        let mut v=json!({"database":tmp.path().join("db"),"site":"eh","entry":book.to_string(),"action":"enqueue","detail":json!({"gallery":book}).to_string()});
+        let row=mutate(&v).unwrap()["items"][0].clone();
+        let dir=PathBuf::from(string(&row,"dir"));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(run(&v,"queue_pending").unwrap()["pending"], true);
+        open(&v).unwrap().execute("UPDATE download SET done=4,state='complete'",[]).unwrap();
+        v["id"]=json!(row["id"].to_string());
+        for i in 0..4 {
+            if i%2==0 { image::RgbImage::new(2,2).save_with_format(dir.join(i.to_string()), image::ImageFormat::Png).unwrap(); }
+            v["index"]=json!(i.to_string());
+            assert_eq!(audit_page(&v).unwrap()["valid"],i%2==0);
+        }
+        v["session"]=json!("other");
+        assert!(audit_page(&v).is_err());
+        v["session"]=json!("");
+        v["action"]=json!("repair");
+        let after=mutate(&v).unwrap();
+        assert_eq!(after["items"][0]["damaged"],2);
+        assert_eq!(after["items"][0]["done"],1);
+        assert!(audit_page(&v).is_err());
+    }
+
     #[test]
     fn restore_offline() {
         let tmp = tempfile::tempdir().unwrap();

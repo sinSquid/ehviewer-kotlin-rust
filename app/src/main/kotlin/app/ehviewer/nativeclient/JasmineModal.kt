@@ -202,6 +202,8 @@ internal fun JasmineModal(
                     sheetState.hide()
                     if (!sheetState.isVisible) currentDismiss() else closing = false
                 }
+            } else {
+                currentStartHide()
             }
         }
     }

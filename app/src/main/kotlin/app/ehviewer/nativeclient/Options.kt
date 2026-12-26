@@ -31,8 +31,8 @@ internal fun Options(api:Api,switch:()->Unit,login:()->Unit) {
     val prefs=ctx.getSharedPreferences("ui",0)
     var cap by remember{mutableStateOf(prefs.getString("cap","512").orEmpty())}
     var folder by remember{mutableStateOf(prefs.getString("folder","").orEmpty())}
-    var proxy by remember{mutableStateOf(prefs.getString("proxy","").orEmpty())}
-    var timeout by remember{mutableStateOf(prefs.getString("timeout","18").orEmpty())}
+    var network by remember { mutableStateOf(NetworkSettings.read(prefs)) }
+    val timeout = network.timeout
     var size by remember{mutableStateOf("…")}
     val scope=rememberCoroutineScope()
     fun notify(msg:String)=notice.show(msg)
@@ -112,17 +112,29 @@ internal fun Options(api:Api,switch:()->Unit,login:()->Unit) {
             }
             cap=data.optInt("cap",512).coerceIn(32,8192).toString()
             folder=data.str("folder").filter{it.isLetterOrDigit()}.take(48)
-            timeout=data.optInt("timeout",18).coerceIn(5,90).toString()
-            prefs.edit().putString("cap",cap).putString("folder",folder).putString("timeout",timeout).apply()
-            api.call("network","proxy" to proxy,"timeout" to timeout)
+            val imported = network.copy(timeout = data.optInt("timeout",18).coerceIn(5,90).toString())
+            NetworkSettingsManager.save(imported)
+            network = imported
+            prefs.edit().putString("cap",cap).putString("folder",folder).apply()
             notify("已合并本地记录")
         }
     }
+    var diagnosing by remember { mutableStateOf(false) }
+    if (diagnosing) NetworkDiagnostics(api) { diagnosing = false }
     var edit by remember{mutableStateOf("")}
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=jasmineGutter)){
         SettingsGroup("账号"){
             SettingsRow("当前站点",api.site.uppercase(),JasmineGlyph.Network,true,onClick=switch)
-            SettingsRow(if(api.session.isBlank())"登录" else "退出登录","",JasmineGlyph.Account,true,onClick=login)
+            SettingsRow(if(api.session.isBlank())"登录" else "退出登录",api.loginState,JasmineGlyph.Account,true,onClick=login)
+            val vault = remember { PrivatePreferences(ctx) }
+            var remembered by remember { mutableStateOf(false) }
+            LaunchedEffect(api) { remembered = vault.load("remembered") != null }
+            if (remembered) SettingsRow("忘记已保存的密码", "同时停用自动登录", JasmineGlyph.Lock, true) {
+                work("清除失败，请重试") {
+                    vault.save("remembered", null)
+                    remembered = false
+                }
+            }
             SettingsRow("后台遮挡",if(ctx.backgroundShield)"已开启" else "已关闭",JasmineGlyph.Lock,true){
                 ctx.updateBackgroundShield(!ctx.backgroundShield)
             }
@@ -136,7 +148,8 @@ internal fun Options(api:Api,switch:()->Unit,login:()->Unit) {
             SettingsRow("下载子目录",folder.ifBlank{"应用私有目录"},JasmineGlyph.FolderManage,true){edit="下载子目录"}
             SettingsRow("缓存上限","$cap MB",JasmineGlyph.Settings,true){edit="缓存上限"}
             SettingsRow("清理图片缓存",size,JasmineGlyph.Trash,true){cache("0")}
-            SettingsRow("代理与超时","$timeout 秒",JasmineGlyph.Network,true){edit="代理与超时"}
+            SettingsRow("代理与超时","${network.mode.label} · $timeout 秒",JasmineGlyph.Network,true){edit="代理与超时"}
+            SettingsRow("连接诊断", "检测当前站点并查看图片耗时", JasmineGlyph.Network, true) { diagnosing = true }
         }
         SettingsGroup("本地数据"){
             var updating by remember{mutableStateOf(false)}
@@ -151,9 +164,13 @@ internal fun Options(api:Api,switch:()->Unit,login:()->Unit) {
             SettingsRow("导入备份","合并当前站点记录",JasmineGlyph.FolderAdd,true){restore.launch(arrayOf("application/json"))}
         }
     }
-    if(edit.isNotEmpty()){
-        var first by remember {mutableStateOf(when(edit){"下载子目录"->folder;"缓存上限"->cap;else->proxy})}
-        var seconds by remember{mutableStateOf(timeout)}
+    if (edit == "代理与超时") {
+        NetworkSettingsDialog(network, close = { edit = "" }) { updated ->
+            network = updated
+            edit = ""
+        }
+    } else if (edit.isNotEmpty()) {
+        var first by remember { mutableStateOf(if (edit == "下载子目录") folder else cap) }
         var saving by remember { mutableStateOf(false) }
         var saveError by remember { mutableStateOf<String?>(null) }
         val fieldError = when(edit) {
@@ -161,31 +178,25 @@ internal fun Options(api:Api,switch:()->Unit,login:()->Unit) {
             "缓存上限" -> if (first.toIntOrNull() !in 32..8192) "缓存上限应为 32 到 8192 MB" else null
             else -> null
         }
-        val timeoutError = edit=="代理与超时" && seconds.toIntOrNull() !in 5..90
         ActionDialog({edit=""},title=edit,dismissEnabled=!saving,text={Column{
             OutlinedTextField(first,{first=it;saveError=null},enabled=!saving,isError=fieldError!=null,singleLine=true,
-                label={Text(when(edit){"下载子目录"->"目录名称";"缓存上限"->"MB";else->"代理地址"})})
+                label={Text(if(edit=="下载子目录") "目录名称" else "MB")})
             fieldError?.let { Text(it,color=MaterialTheme.colorScheme.error) }
-            if(edit=="代理与超时") {
-                OutlinedTextField(seconds,{seconds=it;saveError=null},enabled=!saving,isError=timeoutError,label={Text("超时秒数")})
-                if (timeoutError) Text("超时应为 5 到 90 秒",color=MaterialTheme.colorScheme.error)
-            }
             saveError?.let { Text(it,color=MaterialTheme.colorScheme.error) }
-        }},confirmButton={TextButton(enabled=!saving && fieldError==null && !timeoutError,onClick={
+        }},confirmButton={TextButton(enabled=!saving && fieldError==null,onClick={
             saving = true
             scope.launch {
                 try {
                     when(edit){
                         "下载子目录" -> folder=first
                         "缓存上限" -> { size=api.call("cache","cap" to first).str("mb")+" MB";cap=first }
-                        else -> { api.call("network","proxy" to first,"timeout" to seconds);proxy=first;timeout=seconds }
                     }
-                    prefs.edit().putString("folder",folder).putString("cap",cap).putString("proxy",proxy).putString("timeout",timeout).apply()
+                    prefs.edit().putString("folder",folder).putString("cap",cap).apply()
                     edit=""
                 } catch(e:CancellationException) { throw e }
                 catch(_:Exception) { saveError = if(edit=="代理与超时") "网络设置保存失败，请检查代理地址" else "设置保存失败，请重试" }
                 finally { saving=false }
             }
-        }){Text("保存")}},dismissButton={TextButton(enabled=!saving,onClick={first=if(edit=="缓存上限")"512" else "";seconds="18";saveError=null}){Text("默认")}})
+        }){Text("保存")}},dismissButton={TextButton(enabled=!saving,onClick={first=if(edit=="缓存上限")"512" else "";saveError=null}){Text("默认")}})
     }
 }
